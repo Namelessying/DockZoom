@@ -251,11 +251,35 @@ final class RunningAppsCache {
 // MARK: - Dock 图标 → 应用解析（多进程同名 bundle 时选主进程）
 
 extension RunningAppsCache {
+    /// 代理/增强启动壳 Bundle ID → 目标真实应用 Bundle ID
+    private static let wrapperTargetBundleIDs: [String: String] = [
+        "local.antigravity.proxy": "com.google.antigravity",
+        "com.whitebr1ck.agy-powertools.launcher": "com.google.antigravity",
+        "local.gemini.proxy": "com.google.GeminiMacOS",
+        "local.codex.discord-proxy": "com.hnc.Discord",
+    ]
+
+    /// 若 Dock 图标是代理启动壳（如 "Foo Proxy.app"），解析其指向的真实目标应用 Bundle ID
+    private static func resolvedTargetBundleID(for iconURL: URL, iconBundleID: String) -> String? {
+        if let mapped = wrapperTargetBundleIDs[iconBundleID] {
+            return mapped
+        }
+        let fileName = iconURL.lastPathComponent
+        if fileName.hasSuffix(" Proxy.app") {
+            let baseName = String(fileName.dropLast(" Proxy.app".count))
+            let targetURL = iconURL.deletingLastPathComponent().appendingPathComponent("\(baseName).app")
+            if let targetBid = Bundle(url: targetURL)?.bundleIdentifier, !targetBid.isEmpty {
+                return targetBid
+            }
+        }
+        return nil
+    }
+
     /// 从 Dock 图标反查应用（解决多进程/嵌套 bundle 应用，如 Steam）：
     ///  1. 微信辅助进程图标 → 主微信
-    ///  2. 用图标 .app 的 bundleIdentifier 匹配进程（最可靠；Steam 主程序 steam_osx 的
-    ///     bundleURL 是嵌套 AppBundle 路径，且不出现在 runningApplications 列表中，
-    ///     需用 proc_listpids 全量扫描进程表找回）
+    ///  2. 用图标 .app 的 bundleIdentifier 匹配进程（含代理启动壳映射到真实应用；
+    ///     Steam 主程序 steam_osx 的 bundleURL 是嵌套 AppBundle 路径，且不出现在
+    ///     runningApplications 列表中，需用 proc_listpids 全量扫描进程表找回）
     ///  3. Steam 主进程无法构造 NSRunningApplication 时，明确映射到拥有窗口的 Helper
     ///  4. bundleURL 严格匹配兜底
     static func bestMatch(for fileURL: URL?, title: String?) -> NSRunningApplication? {
@@ -283,25 +307,34 @@ extension RunningAppsCache {
             return pool.first
         }
 
-        // 1) 图标 .app 的 bundleIdentifier 匹配（含进程表全量扫描兜底）
+        // 1) 图标 .app 的 bundleIdentifier 匹配（含代理启动壳映射与进程表全量扫描兜底）
         if let url = fileURL,
            let iconBundle = Bundle(url: url),
-           let bid = iconBundle.bundleIdentifier {
-            var pool = apps.filter { $0.bundleIdentifier == bid }
-            if pool.isEmpty, let pid = Self.findPID(byBundleID: bid),
-               let app = NSRunningApplication(processIdentifier: pid),
-               app.processIdentifier > 0, !app.isTerminated {
-                pool = [app]
-            }
-            if let match = prefer(pool) {
-                return match
+           let iconBid = iconBundle.bundleIdentifier {
+            let candidateBids: [String]
+            if let targetBid = resolvedTargetBundleID(for: url, iconBundleID: iconBid), targetBid != iconBid {
+                candidateBids = [targetBid, iconBid]
+            } else {
+                candidateBids = [iconBid]
             }
 
-            // Steam 的 steam_osx 会出现在进程表，却可能无法构造 NSRunningApplication；
-            // Dock 点击所需的前台/可见状态实际由 Steam Helper 持有。
-            if bid == SteamHandler.mainBundleID,
-               let helper = apps.first(where: { $0.bundleIdentifier == SteamHandler.helperBundleID }) {
-                return helper
+            for bid in candidateBids {
+                var pool = apps.filter { $0.bundleIdentifier == bid }
+                if pool.isEmpty, let pid = Self.findPID(byBundleID: bid),
+                   let app = NSRunningApplication(processIdentifier: pid),
+                   app.processIdentifier > 0, !app.isTerminated {
+                    pool = [app]
+                }
+                if let match = prefer(pool) {
+                    return match
+                }
+
+                // Steam 的 steam_osx 会出现在进程表，却可能无法构造 NSRunningApplication；
+                // Dock 点击所需的前台/可见状态实际由 Steam Helper 持有。
+                if bid == SteamHandler.mainBundleID,
+                   let helper = apps.first(where: { $0.bundleIdentifier == SteamHandler.helperBundleID }) {
+                    return helper
+                }
             }
         }
 
