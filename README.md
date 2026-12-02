@@ -4,7 +4,7 @@
 [![CI](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml/badge.svg)](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-1575F9?logo=apple)](#构建与运行)
 
-macOS Dock 缩放/最小化增强工具（菜单栏应用）。当前正式版：**v0.2.7**。
+macOS Dock 缩放/最小化增强工具（菜单栏应用）。当前正式版：**v0.2.8**。
 
 点击 Dock 图标 → 窗口带着**苹果原生 genie/scale 动画**缩进 Dock；再点一次 → 恢复。
 适配所有应用，包括微信（WeChat）、Finder、Electron 无边框窗口等特殊应用。
@@ -39,6 +39,13 @@ macOS Dock 缩放/最小化增强工具（菜单栏应用）。当前正式版�
 - 开机自启（SMAppService）、菜单栏图标、日志、崩溃保护、
   EventTap 被禁用时立即恢复并定时自检、防 App Nap、权限状态轮询。
 
+### v0.2.8 代理启动壳适配
+
+- 支持将代理/增强启动壳的 Dock 图标（如 `Antigravity Proxy.app`、`Gemini Proxy.app`、`Discord Proxy.app`、`Antigravity (Powertools).app` 以及通用的 `* Proxy.app`）映射到同目录真实运行中的应用。
+- 修复点击或悬停代理启动壳 Dock 图标时，因 Bundle ID 与实际运行进程不一致导致无法触发最小化、恢复和悬停预览的问题。
+
+直接下载：[DockZoom v0.2.8 DMG](https://github.com/Namelessying/DockZoom/releases/download/v0.2.8/DockZoom-0.2.8.dmg)
+
 ### v0.2.7 兼容性更新
 
 - 修复 Steam 的 Dock 图标与 Helper 窗口分属不同进程时，点击后行为异常的问题。
@@ -46,7 +53,7 @@ macOS Dock 缩放/最小化增强工具（菜单栏应用）。当前正式版�
 - 后台应用缺少 AX 窗口信息时，优先激活应用，避免误隐藏。
 - 连续最小化多个窗口时增加短暂间隔，让系统动画稳定启动。
 
-直接下载：[DockZoom v0.2.7 DMG](https://github.com/Namelessying/DockZoom/releases/download/v0.2.7/DockZoom-0.2.7.dmg)
+历史版本：[DockZoom v0.2.7 DMG](https://github.com/Namelessying/DockZoom/releases/download/v0.2.7/DockZoom-0.2.7.dmg)
 
 ### v0.2.6 稳定性更新
 
@@ -105,7 +112,7 @@ open .build/DockZoom.app       # 运行
 DOCKZOOM_SIGN_IDENTITY="Developer ID Application: 你的名称 (TEAMID)" \
 DOCKZOOM_NOTARY_PROFILE="DockZoom-Notary" \
 DOCKZOOM_REQUIRE_DISTRIBUTION=1 \
-./scripts/make-dmg.sh 0.2.7
+./scripts/make-dmg.sh 0.2.8
 ```
 
 脚本会为三个 App 启用 Hardened Runtime（主 App 同时带 Finder 自动化 entitlement）、签名 DMG、提交苹果公证并装订公证票据；任一步失败都会终止发布。
