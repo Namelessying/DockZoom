@@ -3,6 +3,7 @@
 [![版本](https://img.shields.io/github/v/release/Namelessying/DockZoom?label=版本)](https://github.com/Namelessying/DockZoom/releases/latest)
 [![CI](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml/badge.svg)](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-1575F9?logo=apple)](#构建与运行)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 macOS Dock 缩放/最小化增强工具（菜单栏应用）。当前正式版：**v0.2.8**。
 
@@ -179,6 +180,10 @@ DockZoom/
 | <img src="https://github.com/openai.png" width="64" height="64" style="border-radius:22%"> | [OpenAI Codex](https://openai.com/codex/) | 协作开发 / 代码审查 / 测试与文档维护 |
 
 欢迎通过 Issue 反馈问题、Pull Request 提交代码，新贡献者会在此列出。
+
+## 许可证
+
+DockZoom 的原创代码和文档采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。下列参考项目及第三方代码仍遵循各自的许可证。
 
 ## 参考项目与致谢
 

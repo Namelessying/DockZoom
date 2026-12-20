@@ -29,6 +29,6 @@
 	<key>NSAppleEventsUsageDescription</key>
 	<string>需要发送 AppleScript 事件以一次恢复多个最小化的 Finder 窗口</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 DockZoom. MIT License.</string>
+	<string>Copyright © 2026 DockZoom. MITNC-1.0.</string>
 </dict>
 </plist>

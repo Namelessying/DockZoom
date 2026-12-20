@@ -25,6 +25,7 @@ make_bundle() {
     cp ".build/${binary}" "$app/Contents/MacOS/${binary}"
     cp "$plist" "$app/Contents/Info.plist"
     cp Support/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+    cp LICENSE "$app/Contents/Resources/LICENSE"
     printf 'APPL????' > "$app/Contents/PkgInfo"
     if [ -n "$SIGN_IDENTITY" ]; then
         # 对外分发：Developer ID + Hardened Runtime + 时间戳，供后续 notarization。
