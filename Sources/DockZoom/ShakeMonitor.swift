@@ -7,7 +7,33 @@
 //
 
 import Cocoa
-import ApplicationServices
+
+struct WindowShake {
+    private var anchor: CGRect?
+    private var changes = 0
+    private var direction = 0
+    private var started: TimeInterval = 0
+    private var triggered = false
+
+    mutating func moved(_ frame: CGRect, at now: TimeInterval) -> Bool {
+        guard !triggered else { return false }
+        guard let previous = anchor, previous.size == frame.size, now - started <= 1.05 else {
+            started = now
+            anchor = frame
+            changes = 0
+            direction = 0
+            return false
+        }
+        let dx = frame.minX - previous.minX
+        guard abs(dx) >= 34 else { return false }
+        let next = dx > 0 ? 1 : -1
+        if direction != 0 && direction != next { changes += 1 }
+        direction = next
+        anchor = frame
+        triggered = changes >= 3
+        return triggered
+    }
+}
 
 func shakeEventTapCallback(
     proxy: CGEventTapProxy,
@@ -25,18 +51,11 @@ final class ShakeMonitor {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
 
-    // 手势状态
-    private var tracking = false
-    private var lastX: CGFloat = 0
-    private var lastDirection: Int = 0
-    private var directionChanges = 0
-    private var startTime: TimeInterval = 0
-    private var lastShakeTime: TimeInterval = 0
-    private var shakenWindow: (pid: pid_t, windowId: CGWindowID)?
-
-    private let minSegment: CGFloat = 34
-    private let maxDuration: TimeInterval = 1.05
-    private let cooldown: TimeInterval = 1.0
+    private var targetID: CGWindowID?
+    private var gesture = WindowShake()
+    private var lastSample: TimeInterval = 0
+    private var lastShake: TimeInterval = -.infinity
+    private var startX: CGFloat = 0
 
     func start() {
         guard eventTap == nil else { return }
@@ -73,90 +92,46 @@ final class ShakeMonitor {
         }
         runLoopSource = nil
         eventTap = nil
+        targetID = nil
     }
 
     func handleEvent(type: CGEventType, event: CGEvent) {
-        guard SettingsManager.shared.shakeToFocusEnabled else { return }
-
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            targetID = nil
+            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
         switch type {
         case .leftMouseDown:
-            beginTracking(event)
+            targetID = nil
+            guard now - lastShake > 1 else { return }
+            // The window number is already part of a mouse event. No AX query
+            // or full WindowServer listing is needed for ordinary clicks.
+            let value = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+            guard let id = CGWindowID(exactly: value), id > 0 else { return }
+            targetID = id
+            gesture = WindowShake()
+            startX = event.location.x
+            lastSample = 0
         case .leftMouseDragged:
-            guard tracking else { return }
-            trackDrag(event)
+            guard let id = targetID, now - lastSample >= 0.025,
+                  lastSample > 0 || abs(event.location.x - startX) > 3 else { return }
+            lastSample = now
+            guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+                  let window = list.first, WindowStateTracker.isLikelyVisibleWindow(window),
+                  let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  gesture.moved(rect, at: now) else { return }
+            targetID = nil
+            lastShake = now
+            DebugLogger.shared.log("摇窗聚焦触发 (pid=\(pid))")
+            WindowManager.shared.handleShake(shakenWindow: (pid, id))
         case .leftMouseUp:
-            tracking = false
-            lastDirection = 0
-            directionChanges = 0
+            targetID = nil
         default:
             break
         }
-    }
-
-    // MARK: - 手势检测
-
-    private func beginTracking(_ event: CGEvent) {
-        let now = Date().timeIntervalSince1970
-        guard now - lastShakeTime > cooldown else { return }
-        guard let window = windowAt(event.location) else {
-            tracking = false
-            return
-        }
-        tracking = true
-        lastX = event.location.x
-        lastDirection = 0
-        directionChanges = 0
-        startTime = now
-        shakenWindow = window
-    }
-
-    private func trackDrag(_ event: CGEvent) {
-        let x = event.location.x
-        let dx = x - lastX
-        guard abs(dx) >= minSegment else { return }
-        let direction = dx > 0 ? 1 : -1
-        if lastDirection != 0 && direction != lastDirection {
-            directionChanges += 1
-            if directionChanges >= 3 {
-                let elapsed = Date().timeIntervalSince1970 - startTime
-                if elapsed <= maxDuration {
-                    trigger()
-                    tracking = false
-                    lastDirection = 0
-                    directionChanges = 0
-                }
-                return
-            }
-        }
-        lastDirection = direction
-        lastX = x
-    }
-
-    private func trigger() {
-        lastShakeTime = Date().timeIntervalSince1970
-        guard let shakenWindow else { return }
-        DebugLogger.shared.log("摇窗聚焦触发 (pid=\(shakenWindow.pid))")
-        WindowManager.shared.handleShake(shakenWindow: shakenWindow)
-    }
-
-    /// 鼠标下的窗口（AX 实时命中）
-    private func windowAt(_ cgPoint: CGPoint) -> (pid: pid_t, windowId: CGWindowID)? {
-        let systemWide = AXUIElementCreateSystemWide()
-        var element: AXUIElement?
-        let err = AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &element)
-        guard err == .success, let el = element else { return nil }
-        var wid: CGWindowID = 0
-        guard _AXUIElementGetWindow(el, &wid) == .success, wid != 0 else { return nil }
-        // 定位所属进程
-        guard let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else {
-            return nil
-        }
-        for entry in list {
-            if let num = entry[kCGWindowNumber as String] as? Int, CGWindowID(num) == wid,
-               let pid = entry[kCGWindowOwnerPID as String] as? Int32 {
-                return (pid_t(pid), wid)
-            }
-        }
-        return nil
     }
 }

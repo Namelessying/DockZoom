@@ -138,6 +138,10 @@ enum DockPosition {
 final class DockPositionManager {
     static let shared = DockPositionManager()
 
+    private var orientation = DockPosition.bottom
+    private var autoHidden = false
+    var needsLiveHitTest: Bool { isMagnificationEnabled || autoHidden }
+
     /// 是否启用放大效果（com.apple.dock magnification）
     private(set) var isMagnificationEnabled: Bool = false
     /// 静态图标边长（com.apple.dock tilesize）
@@ -171,6 +175,12 @@ final class DockPositionManager {
 
     func loadDockPreferences() {
         let appId = "com.apple.dock" as CFString
+        autoHidden = CFPreferencesCopyAppValue("autohide" as CFString, appId) as? Bool ?? false
+        switch CFPreferencesCopyAppValue("orientation" as CFString, appId) as? String {
+        case "left": orientation = .left
+        case "right": orientation = .right
+        default: orientation = .bottom
+        }
         if let value = CFPreferencesCopyAppValue("magnification" as CFString, appId) as? Bool {
             isMagnificationEnabled = value
         }
@@ -194,7 +204,7 @@ final class DockPositionManager {
         if visibleFrame.origin.y > frame.origin.y + 0.5 { return .bottom }
         if visibleFrame.origin.x > frame.origin.x + 0.5 { return .left }
         if visibleFrame.size.width < frame.size.width - 0.5 { return .right }
-        return .bottom
+        return orientation
     }
 
     /// 指定屏幕上的 Dock 真实像素厚度

@@ -36,7 +36,7 @@ build_universal() {
 }
 
 build_universal "DockZoom" "Sources/DockZoom/*.swift"
-build_universal "DockZoom 开关" "Sources/Launcher/*.swift"
-build_universal "卸载 DockZoom" "Sources/Uninstaller/*.swift"
+build_universal "DockZoom 开关" "Sources/Launcher/*.swift Sources/DockZoom/DockZoomIcon.swift Sources/DockZoom/DockMark.swift Sources/DockZoom/PanelStyle.swift"
+build_universal "卸载 DockZoom" "Sources/Uninstaller/*.swift Sources/DockZoom/DockZoomIcon.swift"
 
 echo "Built 3 个应用 ($MODE, universal, min macOS $MIN_OS)"

@@ -28,6 +28,7 @@ final class WindowStateTracker {
     private let queue = DispatchQueue(label: "com.dockzoom.state", qos: .utility)
     private let urgentQueue = DispatchQueue(label: "com.dockzoom.state.urgent", qos: .userInteractive)
     private var started = false
+    private var session: UUID?
     private var workspaceObservers: [NSObjectProtocol] = []
     /// 过期快照只能放行给系统，不能据此吞掉 Dock 点击。
     // AX 服务偶尔会因单个应用无响应而拖慢周期采样；允许跨过数个采样周期，
@@ -37,6 +38,10 @@ final class WindowStateTracker {
     func start() {
         guard !started else { return }
         started = true
+        lock.lock()
+        session = UUID()
+        lock.unlock()
+        RunningAppsCache.shared.invalidate()
 
         let center = NSWorkspace.shared.notificationCenter
 
@@ -76,6 +81,26 @@ final class WindowStateTracker {
         timer = t
     }
 
+    func stop() {
+        guard started else { return }
+        started = false
+        timer?.cancel()
+        timer = nil
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.forEach { center.removeObserver($0) }
+        workspaceObservers.removeAll()
+        lock.lock()
+        session = nil
+        snapshots.removeAll()
+        lock.unlock()
+    }
+
+    private var currentSession: UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return session
+    }
+
     // MARK: - 查询
 
     /// O(1) 意图决策（基于快照，无任何 AX/CG 调用）
@@ -105,7 +130,7 @@ final class WindowStateTracker {
 
     private func freshSnapshot(forPID pid: pid_t) -> Snapshot? {
         guard pid > 0 else { return nil }
-        let now = Date().timeIntervalSince1970
+        let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         let result = snapshots[pid].flatMap { now - $0.updatedAt <= snapshotMaxAge ? $0 : nil }
         lock.unlock()
@@ -115,7 +140,9 @@ final class WindowStateTracker {
     // MARK: - 刷新
 
     /// 全量刷新（1s 周期）：CG 列表只取一次，按 pid 计数
-    func refresh() {
+    private func refresh() {
+        guard let session = currentSession else { return }
+        let sampledAt = ProcessInfo.processInfo.systemUptime
         var cgCounts: [pid_t: Int] = [:]
         if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for e in list {
@@ -131,13 +158,14 @@ final class WindowStateTracker {
         let livePIDs = Set(apps.map(\.processIdentifier))
         for app in apps {
             let pid = app.processIdentifier
-            let sampledAt = Date().timeIntervalSince1970
+            guard currentSession == session else { return }
+            guard pid > 0, !app.isTerminated else { continue }
             let isHidden = app.isHidden
             let visibleCount = cgCounts[pid] ?? 0
             // 有 CG 可见窗口或整个应用已隐藏时，QuickAction 不需要 AX 最小化数；
             // 只查询“无可见且未隐藏”的应用，避免每秒轰炸所有进程的 AX 服务。
             let axMin = (!SteamHandler.handles(app.bundleIdentifier) && !isHidden && visibleCount == 0)
-                ? service.minimizedWindows(service.windows(for: app)).count
+                ? service.minimizedIDs(for: pid).count
                 : 0
             store(Snapshot(
                 isActive: app.isActive,
@@ -145,61 +173,44 @@ final class WindowStateTracker {
                 visibleCount: visibleCount,
                 minimizedCount: axMin,
                 updatedAt: sampledAt
-            ), forPID: pid)
+            ), forPID: pid, in: session)
         }
         lock.lock()
-        snapshots = snapshots.filter { livePIDs.contains($0.key) }
+        if self.session == session {
+            snapshots = snapshots.filter { livePIDs.contains($0.key) || $0.value.updatedAt > sampledAt }
+        }
         lock.unlock()
     }
 
     /// 单个应用立即刷新（窗口动作完成后调用，保证下一次点击决策准确）
     func refreshNow(for app: NSRunningApplication) {
-        urgentQueue.async { [weak self] in
-            guard let self else { return }
-            let pid = app.processIdentifier
-            guard pid > 0, !app.isTerminated else { return }
-            let sampledAt = Date().timeIntervalSince1970
-            let service = WindowThumbnailService.shared
-            let axMin = SteamHandler.handles(app.bundleIdentifier)
-                ? 0
-                : service.minimizedWindows(service.windows(for: app)).count
-            let cgVisible = Self.countCGVisible(pid: pid)
-            self.store(Snapshot(
-                isActive: app.isActive,
-                isHidden: app.isHidden,
-                visibleCount: cgVisible,
-                minimizedCount: axMin,
-                updatedAt: sampledAt
-            ), forPID: pid)
-        }
+        refreshAfterWindowTransition(for: app, delay: 0)
     }
 
-    /// 最小化/恢复带有系统动画，立即采样会读到过渡态；动画结束后再刷新。
+    /// 通过会话标识丢弃暂停前排队的工作，避免恢复后写回旧快照。
     func refreshAfterWindowTransition(for app: NSRunningApplication, delay: TimeInterval = 0.45) {
-        urgentQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak app] in
-            guard let self, let app else { return }
+        guard let session = currentSession else { return }
+        urgentQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.currentSession == session else { return }
             let pid = app.processIdentifier
             guard pid > 0, !app.isTerminated else { return }
-            let sampledAt = Date().timeIntervalSince1970
+            let sampledAt = ProcessInfo.processInfo.systemUptime
             let service = WindowThumbnailService.shared
-            let axMin = SteamHandler.handles(app.bundleIdentifier)
-                ? 0
-                : service.minimizedWindows(service.windows(for: app)).count
             let cgVisible = Self.countCGVisible(pid: pid)
+            let axMin = SteamHandler.handles(app.bundleIdentifier) || app.isHidden || cgVisible > 0
+                ? 0 : service.minimizedIDs(for: pid).count
+            guard !app.isTerminated else { return }
             self.store(Snapshot(
-                isActive: app.isActive,
-                isHidden: app.isHidden,
-                visibleCount: cgVisible,
-                minimizedCount: axMin,
-                updatedAt: sampledAt
-            ), forPID: pid)
+                isActive: app.isActive, isHidden: app.isHidden, visibleCount: cgVisible,
+                minimizedCount: axMin, updatedAt: sampledAt
+            ), forPID: pid, in: session)
         }
     }
 
     /// 较早开始的周期采样不得覆盖动作后的紧急采样。
-    private func store(_ snapshot: Snapshot, forPID pid: pid_t) {
+    private func store(_ snapshot: Snapshot, forPID pid: pid_t, in session: UUID) {
         lock.lock()
-        if snapshots[pid]?.updatedAt ?? 0 <= snapshot.updatedAt {
+        if self.session == session, snapshots[pid]?.updatedAt ?? 0 <= snapshot.updatedAt {
             snapshots[pid] = snapshot
         }
         lock.unlock()
@@ -212,7 +223,7 @@ final class WindowStateTracker {
         lock.unlock()
     }
 
-    private static func isLikelyVisibleWindow(_ entry: [String: Any]) -> Bool {
+    static func isLikelyVisibleWindow(_ entry: [String: Any]) -> Bool {
         let layer = entry[kCGWindowLayer as String] as? Int ?? 1
         let alpha = entry[kCGWindowAlpha as String] as? Double ?? 1
         let bounds = (entry[kCGWindowBounds as String] as? [String: Any]).flatMap {

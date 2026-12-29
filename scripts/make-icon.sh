@@ -7,7 +7,8 @@ ICONSET=".build/AppIcon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
 
-swift scripts/make-icon.swift "$ICONSET" Support/AppIcon.icns
+swiftc -parse-as-library Sources/DockZoom/DockZoomIcon.swift Sources/DockZoom/DockMark.swift scripts/make-icon.swift -o .build/make-icon
+.build/make-icon "$ICONSET" Support/AppIcon.icns
 cp "$ICONSET/icon_512x512@2x.png" images/app-icon@2x.png
 cp "$ICONSET/icon_128x128@2x.png" images/app-icon.png
 rm -rf "$ICONSET"

@@ -15,7 +15,20 @@ final class DebugLogger {
     private let maxFileSize: UInt64 = 2 * 1024 * 1024
 
     /// 用户设置里的日志开关（默认开）
-    var enabled: Bool = true
+    private let stateLock = NSLock()
+    private var loggingEnabled = true
+    var enabled: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return loggingEnabled
+        }
+        set {
+            stateLock.lock()
+            loggingEnabled = newValue
+            stateLock.unlock()
+        }
+    }
 
     private init() {
         let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
@@ -27,11 +40,15 @@ final class DebugLogger {
 
     func log(_ message: String) {
         guard enabled else { return }
-        let line = "[\(Self.timestamp())] \(message)\n"
-        NSLog("DockZoom: \(message)")
+        let date = Date()
         queue.async { [weak self] in
-            self?.write(line)
+            NSLog("DockZoom: %@", message)
+            self?.write("[\(Self.formatter.string(from: date))] \(message)\n")
         }
+    }
+
+    func flush() {
+        queue.sync { try? fileHandle?.synchronize() }
     }
 
     func openLogDirectory() {
@@ -62,9 +79,9 @@ final class DebugLogger {
         try? FileManager.default.moveItem(at: fileURL, to: backup)
     }
 
-    private static func timestamp() -> String {
+    private static let formatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        return f.string(from: Date())
-    }
+        return f
+    }()
 }

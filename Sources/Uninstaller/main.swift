@@ -12,10 +12,11 @@ final class UninstallerAppDelegate: NSObject, NSApplicationDelegate {
     private var uninstallPreparedObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DockZoomIcon.install()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
 
-        let alert = NSAlert()
+        let alert = DockZoomIcon.alert()
         alert.messageText = "卸载 DockZoom？"
         alert.informativeText = """
         将执行以下操作：
@@ -41,6 +42,10 @@ final class UninstallerAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] note in
+            if note.userInfo?["updating"] as? Bool == true {
+                self?.cancelDuringUpdate()
+                return
+            }
             let success = note.userInfo?["success"] as? Bool ?? false
             self?.continueUninstall(loginItemRemoved: success)
         }
@@ -73,6 +78,16 @@ final class UninstallerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var hasContinued = false
+
+    private func cancelDuringUpdate() {
+        guard !hasContinued else { return }
+        hasContinued = true
+        let alert = DockZoomIcon.alert()
+        alert.messageText = "DockZoom 正在更新"
+        alert.informativeText = "请等更新结束后再卸载。"
+        alert.runModal()
+        NSApp.terminate(nil)
+    }
 
     private func continueUninstall(loginItemRemoved: Bool) {
         guard !hasContinued else { return }
@@ -123,7 +138,7 @@ final class UninstallerAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 5. 完成提示
-        let done = NSAlert()
+        let done = DockZoomIcon.alert()
         if let recycleError {
             done.messageText = "卸载未完全完成"
             done.informativeText = "应用未能全部移到废纸篓：\(recycleError.localizedDescription)"

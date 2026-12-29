@@ -22,12 +22,8 @@ func dockEventTapCallback(
 final class DockEventMonitor {
     static let shared = DockEventMonitor()
 
-    /// 点击 Dock 图标时回调；返回 true 表示本工具已接管（吞掉该事件）
-    var onClick: ((NSRunningApplication, Bool) -> Bool)?   // (app, isWeChatHelper)
-
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private let workQueue = DispatchQueue(label: "com.dockzoom.dockevent", qos: .userInteractive)
     private let iconCache = DockIconCache()
 
     // 连击防抖（防抖期间静默吞掉，绝不放行给系统）
@@ -70,6 +66,7 @@ final class DockEventMonitor {
         }
         runLoopSource = nil
         eventTap = nil
+        lastClickPID = -1
         iconCache.stop()
     }
 
@@ -99,7 +96,7 @@ final class DockEventMonitor {
             }
             return nil
         }
-        guard type == .leftMouseDown else { return Unmanaged.passUnretained(event) }
+        guard type == .leftMouseDown, DockDecision.handlesClick(flags: event.flags) else { return Unmanaged.passUnretained(event) }
 
         let location = event.location
 
@@ -107,14 +104,13 @@ final class DockEventMonitor {
         guard isInDockZone(location) else { return Unmanaged.passUnretained(event) }
 
         // 2. 反查被点击的 Dock 图标 → 目标应用（未命中 = 文件夹/废纸篓/未运行 → 放行）
-        guard let (app, isHelper) = resolveClickedApp(at: location) else {
+        guard let (app, isHelper, iconID) = resolveClickedApp(at: location) else {
             return Unmanaged.passUnretained(event)
         }
 
         // 黑名单必须在消费事件之前判断。WindowManager 的二次防线返回 false 时，
         // EventTap 已无法把异步结果交还给系统。
-        let settingsBundleID = SteamHandler.settingsBundleID(for: app.bundleIdentifier)
-        if SettingsManager.shared.shouldSkipDockHandling(bundleID: settingsBundleID) {
+        if SettingsManager.shared.shouldSkipDockHandling(bundleID: app.bundleIdentifier, iconBundleID: iconID) {
             return Unmanaged.passUnretained(event)
         }
 
@@ -127,7 +123,7 @@ final class DockEventMonitor {
 
         // 4. 已解析到运行中的应用图标 → 事件由本工具完全接管，绝不放行给系统，
         //    杜绝"系统也执行一步"的双重行为（超时放行/防抖放行都会触发系统 Reopen）
-        let now = Date().timeIntervalSince1970
+        let now = ProcessInfo.processInfo.systemUptime
         if app.processIdentifier == lastClickPID && now - lastClickTime < clickDebounce {
             return nil   // 快速连击：静默丢弃（第一击的动作正在执行）
         }
@@ -136,7 +132,7 @@ final class DockEventMonitor {
 
         DebugLogger.shared.log("点击接管: app=\(app.localizedName ?? "?") helper=\(isHelper) 意图=\(action)")
 
-        workQueue.async {
+        WindowManager.shared.async {
             WindowManager.shared.handleDockClick(app: app, isWeChatHelper: isHelper, quickAction: action)
         }
         return nil
@@ -170,8 +166,10 @@ final class DockEventMonitor {
     // MARK: - 图标反查
 
     /// 对外暴露：缓存图标命中（供悬停预览使用）
-    func hitTestIcon(at cgPoint: CGPoint) -> DockIconCache.DockIcon? {
-        iconCache.hitTest(cgPoint)
+    func hitTestIcon(at cgPoint: CGPoint, liveFallback: Bool = false) -> DockIconCache.DockIcon? {
+        if liveFallback && DockPositionManager.shared.needsLiveHitTest { return liveIcon(at: cgPoint) }
+        if let cached = iconCache.hitTest(cgPoint) { return cached }
+        return liveFallback ? liveIcon(at: cgPoint) : nil
     }
 
     /// 对外暴露：是否在 Dock 区域（供悬停预览的保持显示判断）
@@ -184,39 +182,28 @@ final class DockEventMonitor {
         iconCache.refreshNow()
     }
 
-    private func resolveClickedApp(at cgPoint: CGPoint) -> (NSRunningApplication, Bool)? {
-        // 1) 缓存命中（快路径）
-        if let icon = iconCache.hitTest(cgPoint) {
-            if let app = app(for: icon.fileURL, title: icon.title) {
-                return (app, WeChatHandler.isHelperURL(icon.fileURL))
-            }
-        }
-        // 2) AX 实时命中（自动隐藏 Dock / 缓存滞后的兜底）
-        let systemWide = AXUIElementCreateSystemWide()
-        var element: AXUIElement?
-        let err = AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &element)
-        guard err == .success, let el = element, isDockIconElement(el) else { return nil }
-        let url = WindowThumbnailService.shared.axGet(el, kAXURLAttribute).1 as? URL
-        let title = WindowThumbnailService.shared.axGet(el, kAXTitleAttribute).1 as? String
-        guard let app = app(for: url, title: title) else { return nil }
-        return (app, WeChatHandler.isHelperURL(url))
+    private func resolveClickedApp(at point: CGPoint) -> (NSRunningApplication, Bool, String?)? {
+        guard let icon = hitTestIcon(at: point, liveFallback: true),
+              let app = RunningAppsCache.bestMatch(for: icon.fileURL, title: icon.title) else { return nil }
+        return (app, WeChatHandler.isHelperURL(icon.fileURL), icon.bundleID)
     }
 
-    /// 判断 AX 元素是否为 Dock 图标（role 或父 role 为 AXDockItem）
-    private func isDockIconElement(_ element: AXUIElement) -> Bool {
-        let role = WindowThumbnailService.shared.axGet(element, kAXRoleAttribute).1 as? String
-        if role == "AXDockItem" { return true }
-        if let rawParent = WindowThumbnailService.shared.axGet(element, kAXParentAttribute).1 {
-            let parent = rawParent as! AXUIElement
-            let parentRole = WindowThumbnailService.shared.axGet(parent, kAXRoleAttribute).1 as? String
-            if parentRole == "AXDockItem" { return true }
+    private func liveIcon(at point: CGPoint) -> DockIconCache.DockIcon? {
+        let service = WindowThumbnailService.shared
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.08)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+              var element = hit else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.08)
+        if service.axGet(element, kAXRoleAttribute).1 as? String != "AXDockItem" {
+            guard let parent = service.axGet(element, kAXParentAttribute).1,
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            element = parent as! AXUIElement
+            AXUIElementSetMessagingTimeout(element, 0.08)
+            guard service.axGet(element, kAXRoleAttribute).1 as? String == "AXDockItem" else { return nil }
         }
-        return false
-    }
-
-    private func app(for fileURL: URL?, title: String?) -> NSRunningApplication? {
-        // 统一解析：优先微信主应用、优先同名主进程（Steam 主程序与 Helper 共用 bundleURL）
-        RunningAppsCache.bestMatch(for: fileURL, title: title)
+        return DockIconCache.icon(from: element)
     }
 }
 
@@ -228,6 +215,7 @@ final class DockIconCache {
         var title: String
         var fileURL: URL?
         var isApp: Bool
+        var bundleID: String? { fileURL.flatMap { Bundle(url: $0)?.bundleIdentifier } }
     }
 
     private var icons: [DockIcon] = []
@@ -248,16 +236,35 @@ final class DockIconCache {
     func stop() {
         timer?.invalidate()
         timer = nil
+        lock.lock()
+        icons = []
+        lock.unlock()
+    }
+
+    static func hit(at point: CGPoint, in icons: [DockIcon]) -> DockIcon? {
+        // Adjacent tiles must never steal a click within the actual bounds.
+        icons.first { $0.isApp && $0.rect.contains(point) }
     }
 
     func hitTest(_ point: CGPoint) -> DockIcon? {
         lock.lock()
         defer { lock.unlock() }
-        return icons.first { $0.rect.insetBy(dx: -4, dy: -4).contains(point) }
+        return Self.hit(at: point, in: icons)
     }
 
     func refreshNow() {
         refreshQueue.async { [weak self] in self?.refresh() }
+    }
+
+    static func icon(from item: AXUIElement) -> DockIcon? {
+        let service = WindowThumbnailService.shared
+        let subrole = service.axGet(item, kAXSubroleAttribute).1 as? String ?? ""
+        guard let url = service.axGet(item, kAXURLAttribute).1 as? URL, url.isFileURL,
+              subrole == "AXApplicationDockItem" || (subrole.isEmpty && url.pathExtension == "app"),
+              let p = service.axCGPoint(service.axGet(item, kAXPositionAttribute).1),
+              let s = service.axCGSize(service.axGet(item, kAXSizeAttribute).1), s.width > 0, s.height > 0 else { return nil }
+        let title = service.axGet(item, kAXTitleAttribute).1 as? String ?? ""
+        return DockIcon(rect: CGRect(origin: p, size: s), title: title, fileURL: url, isApp: true)
     }
 
     private func refresh() {
@@ -277,22 +284,7 @@ final class DockIconCache {
                   role == kAXListRole else { continue }
             guard let items = service.axGet(child, kAXChildrenAttribute).1 as? [AXUIElement] else { continue }
             for item in items {
-                guard let p = service.axCGPoint(service.axGet(item, kAXPositionAttribute).1),
-                      let s = service.axCGSize(service.axGet(item, kAXSizeAttribute).1) else { continue }
-                let rect = CGRect(origin: p, size: s)
-                let title = service.axGet(item, kAXTitleAttribute).1 as? String ?? ""
-                let url = service.axGet(item, kAXURLAttribute).1 as? URL
-                let subrole = service.axGet(item, kAXSubroleAttribute).1 as? String ?? ""
-
-                // 过滤非应用图标：
-                // macOS 26+ 的 Dock 中所有图标（含文件夹/分隔符/废纸篓）的 role 都是 AXDockItem，
-                // 只有 subrole == AXApplicationDockItem 才是应用图标（诊断实测）
-                let isAppIcon = subrole == "AXApplicationDockItem"
-                    || url?.pathExtension == "app"
-
-                if isAppIcon {
-                    newIcons.append(DockIcon(rect: rect, title: title, fileURL: url, isApp: true))
-                }
+                if let icon = Self.icon(from: item) { newIcons.append(icon) }
             }
         }
         lock.lock()

@@ -37,14 +37,14 @@ final class WindowThumbnailService {
     }
 
     func axCGPoint(_ value: CFTypeRef?) -> CGPoint? {
-        guard let value = value else { return nil }
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var p = CGPoint.zero
         guard AXValueGetValue(value as! AXValue, .cgPoint, &p) else { return nil }
         return p
     }
 
     func axCGSize(_ value: CFTypeRef?) -> CGSize? {
-        guard let value = value else { return nil }
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var s = CGSize.zero
         guard AXValueGetValue(value as! AXValue, .cgSize, &s) else { return nil }
         return s
@@ -98,6 +98,22 @@ final class WindowThumbnailService {
         cachedOnScreenAt = Date().timeIntervalSince1970
         listLock.unlock()
         return fresh
+    }
+
+    /// A small, read-only sample for the overview. No title, bounds or screenshot requests.
+    func minimizedIDs(for pid: pid_t) -> Set<CGWindowID> {
+        let appRef = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appRef, 0.15)
+        guard let windows = axGet(appRef, kAXWindowsAttribute).1 as? [AXUIElement] else { return [] }
+        var ids = Set<CGWindowID>()
+        for window in windows {
+            AXUIElementSetMessagingTimeout(window, 0.15)
+            guard axGet(window, kAXMinimizedAttribute).1 as? Bool == true,
+                  axGet(window, kAXSubroleAttribute).1 as? String != kAXFloatingWindowSubrole else { continue }
+            var id = CGWindowID(0)
+            if _AXUIElementGetWindow(window, &id) == .success && id > 0 { ids.insert(id) }
+        }
+        return ids
     }
 
     // MARK: - 窗口枚举
@@ -275,13 +291,8 @@ extension RunningAppsCache {
         return nil
     }
 
-    /// 从 Dock 图标反查应用（解决多进程/嵌套 bundle 应用，如 Steam）：
-    ///  1. 微信辅助进程图标 → 主微信
-    ///  2. 用图标 .app 的 bundleIdentifier 匹配进程（含代理启动壳映射到真实应用；
-    ///     Steam 主程序 steam_osx 的 bundleURL 是嵌套 AppBundle 路径，且不出现在
-    ///     runningApplications 列表中，需用 proc_listpids 全量扫描进程表找回）
-    ///  3. Steam 主进程无法构造 NSRunningApplication 时，明确映射到拥有窗口的 Helper
-    ///  4. bundleURL 严格匹配兜底
+    /// Resolve the foreground/window-owning member of a family without scanning
+    /// every process on the event tap. An unopened app belongs to LaunchServices.
     static func bestMatch(for fileURL: URL?, title: String?) -> NSRunningApplication? {
         let apps = shared.apps()
 
@@ -307,35 +318,13 @@ extension RunningAppsCache {
             return pool.first
         }
 
-        // 1) 图标 .app 的 bundleIdentifier 匹配（含代理启动壳映射与进程表全量扫描兜底）
-        if let url = fileURL,
-           let iconBundle = Bundle(url: url),
-           let iconBid = iconBundle.bundleIdentifier {
-            let candidateBids: [String]
-            if let targetBid = resolvedTargetBundleID(for: url, iconBundleID: iconBid), targetBid != iconBid {
-                candidateBids = [targetBid, iconBid]
-            } else {
-                candidateBids = [iconBid]
+        if let url = fileURL, let iconID = Bundle(url: url)?.bundleIdentifier {
+            if SteamHandler.handles(iconID) { return SteamHandler.windowOwner(in: apps) }
+            if let target = resolvedTargetBundleID(for: url, iconBundleID: iconID), target != iconID {
+                if SteamHandler.handles(target) { return SteamHandler.windowOwner(in: apps) }
+                return prefer(apps.filter { $0.bundleIdentifier == target && !$0.isTerminated })
             }
-
-            for bid in candidateBids {
-                var pool = apps.filter { $0.bundleIdentifier == bid }
-                if pool.isEmpty, let pid = Self.findPID(byBundleID: bid),
-                   let app = NSRunningApplication(processIdentifier: pid),
-                   app.processIdentifier > 0, !app.isTerminated {
-                    pool = [app]
-                }
-                if let match = prefer(pool) {
-                    return match
-                }
-
-                // Steam 的 steam_osx 会出现在进程表，却可能无法构造 NSRunningApplication；
-                // Dock 点击所需的前台/可见状态实际由 Steam Helper 持有。
-                if bid == SteamHandler.mainBundleID,
-                   let helper = apps.first(where: { $0.bundleIdentifier == SteamHandler.helperBundleID }) {
-                    return helper
-                }
-            }
+            if let app = prefer(apps.filter({ $0.bundleIdentifier == iconID && !$0.isTerminated })) { return app }
         }
 
         // 2) bundleURL 严格匹配兜底
@@ -347,21 +336,14 @@ extension RunningAppsCache {
         return nil
     }
 
-    /// 全量扫描系统进程表，按 bundleIdentifier 找存活进程
-    /// （Steam 主程序等嵌套 bundle 进程不会出现在 runningApplications 中）
-    static func findPID(byBundleID bid: String) -> pid_t? {
-        var pids = [pid_t](repeating: 0, count: 4096)
-        let n = proc_listpids(1 /* PROC_ALL_PIDS */, 0, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        guard n > 0 else { return nil }
-        let count = min(Int(n) / MemoryLayout<pid_t>.size, pids.count)
-        for i in 0..<count where pids[i] > 0 {
-            if let app = NSRunningApplication(processIdentifier: pids[i]),
-               app.processIdentifier > 0,
-               app.bundleIdentifier == bid,
-               !app.isTerminated {
-                return pids[i]
-            }
+    static func runningTarget(for bundleID: String) -> NSRunningApplication? {
+        let apps = shared.apps()
+        if SteamHandler.handles(bundleID) { return SteamHandler.windowOwner(in: apps) }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+           let target = resolvedTargetBundleID(for: url, iconBundleID: bundleID) {
+            if SteamHandler.handles(target) { return SteamHandler.windowOwner(in: apps) }
+            return apps.first { $0.bundleIdentifier == target && !$0.isTerminated }
         }
-        return nil
+        return apps.first { $0.bundleIdentifier == bundleID && !$0.isTerminated }
     }
 }

@@ -20,9 +20,24 @@ enum SteamHandler {
         handles(bundleID) ? mainBundleID : bundleID
     }
 
+    static func rank(visible: Int, active: Bool, recent: Bool, regular: Bool) -> Int {
+        (visible > 0 ? 8 : 0) + (recent ? 4 : 0) + (active ? 2 : 0) + (regular ? 1 : 0)
+    }
+
+    static func windowOwner(in apps: [NSRunningApplication]) -> NSRunningApplication? {
+        let candidates = apps.filter { handles($0.bundleIdentifier) && !$0.isTerminated && $0.processIdentifier > 0 }
+        func score(_ app: NSRunningApplication) -> Int {
+            rank(visible: WindowStateTracker.shared.cgVisibleCount(for: app.processIdentifier),
+                 active: app.isActive, recent: WindowManager.shared.wasRecentlyMinimized(app),
+                 regular: app.activationPolicy == .regular)
+        }
+        return candidates.max { score($0) < score($1) }
+    }
+
     static func decide(app: NSRunningApplication, action: DockQuickAction) {
         switch action {
         case .minimize:
+            guard app.isActive, !app.isHidden else { activate(app); return }
             let windows = WindowThumbnailService.shared.windows(for: app)
             let visible = WindowThumbnailService.shared.visibleStandardWindows(windows)
             if !visible.isEmpty {

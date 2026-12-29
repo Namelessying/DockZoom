@@ -7,6 +7,17 @@ cd "$(dirname "$0")/.."
 VERSION="${1:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Support/Info.plist 2>/dev/null || echo 0.1.0)}"
 SIGN_IDENTITY="${DOCKZOOM_SIGN_IDENTITY:-}"
 NOTARY_PROFILE="${DOCKZOOM_NOTARY_PROFILE:-}"
+PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Support/Info.plist)"
+if [ "$VERSION" != "$PLIST_VERSION" ]; then
+    echo "错误: DMG 文件版本与应用版本不一致" >&2
+    exit 1
+fi
+for plist in Support/Launcher-Info.plist Support/Uninstaller-Info.plist; do
+    if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" != "$VERSION" ]; then
+        echo "错误: $plist 与 DockZoom 主程序版本不一致，无法作为自动更新包" >&2
+        exit 1
+    fi
+done
 ./scripts/make-app.sh release
 
 STAGE=".build/dmg-root"
@@ -52,5 +63,12 @@ elif [ -z "$SIGN_IDENTITY" ]; then
     echo "警告: 当前为本机开发包；网络分发前请使用 Developer ID 签名并完成苹果公证。" >&2
 fi
 
+# The signature must cover the final (eventually stapled) DMG bytes.
+if [ "${DOCKZOOM_SIGN_UPDATE:-0}" = "1" ]; then
+    bash scripts/sign-update.sh "$VERSION" "$DMG"
+elif [ -f "$DMG.sig" ]; then
+    # Never pair a freshly rebuilt image with a stale signature.
+    rm -f "$DMG.sig"
+fi
 echo "DMG: $DMG"
 echo "提示：打开 DMG 后把三个应用拖入「应用程序」即可。"

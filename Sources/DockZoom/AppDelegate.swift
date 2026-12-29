@@ -5,26 +5,61 @@
 
 import Cocoa
 import ServiceManagement
+import Carbon.HIToolbox
+
+enum LaunchPolicy {
+    static func showOverview(arguments: [String], isLoginItem: Bool) -> Bool {
+        let silent = ["--background", "--uninstall-cleanup", "--fix-login-item", "--after-update"]
+        return !isLoginItem && !arguments.contains(where: silent.contains)
+    }
+
+    static func isLoginOrService(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event, event.eventID == AEEventID(kAEOpenApplication) else { return false }
+        let reason = event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+        return [AEKeyword(keyAELaunchedAsLogInItem), AEKeyword(keyAELaunchedAsServiceItem)].contains {
+            reason == $0 || event.paramDescriptor(forKeyword: $0) != nil
+        }
+    }
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
     private lazy var menuBar = MenuBarController(settingsProvider: self)
     private var healthTimer: Timer?
+    private var delayedStart: Timer?
     private var permissionTimer: Timer?
     private var hasShownStuckAlert = false
     private var permissionFailCycles = 0
     private(set) var isPaused = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DockZoomIcon.install()
+        // The incoming app signals readiness to LaunchServices before registering
+        // any taps or shortcuts. Wait until the old process actually exits.
+        let args = CommandLine.arguments
+        if let index = args.firstIndex(of: "--after-update"), args.indices.contains(index + 1),
+           let pid = pid_t(args[index + 1]), pid != ProcessInfo.processInfo.processIdentifier,
+           let outgoing = NSRunningApplication(processIdentifier: pid), outgoing.bundleIdentifier == Bundle.main.bundleIdentifier {
+            let deadline = Date().addingTimeInterval(20)
+            delayedStart = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
+                if outgoing.isTerminated {
+                    timer.invalidate()
+                    self?.delayedStart = nil
+                    self?.startApplication(showOverview: false)
+                } else if Date() > deadline {
+                    timer.invalidate()
+                    NSApp.terminate(nil)
+                }
+            }
+            return
+        }
+        let background = LaunchPolicy.isLoginOrService(NSAppleEventManager.shared().currentAppleEvent)
+        startApplication(showOverview: LaunchPolicy.showOverview(arguments: args, isLoginItem: background))
+    }
+
+    private func startApplication(showOverview: Bool) {
         DebugLogger.shared.enabled = SettingsManager.shared.logEnabled
         DebugLogger.shared.log("DockZoom 启动 (v\(kDockZoomVersion))")
         installCrashHandlers()
-
-        // 支持 --settings 启动参数：启动即打开设置面板（截图/演示/调试用）
-        if CommandLine.arguments.contains("--settings") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                SettingsWindowController.shared.show()
-            }
-        }
 
         // 支持 --fix-login-item 启动参数：重注册登录项（刷新系统设置里显示的版本信息）
         if CommandLine.arguments.contains("--fix-login-item") {
@@ -87,6 +122,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
             }
         }
 
+        NotificationCenter.default.addObserver(
+            forName: SettingsManager.monitorOptionsChangedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.isPaused, self.permissionTimer == nil else { return }
+            HoverEventMonitor.shared.cancel()
+            self.syncOptionalMonitors()
+        }
+
         // 暂停快捷键（⌃⌥⇧⌘F13）触发
         NotificationCenter.default.addObserver(
             forName: SettingsManager.togglePauseNotification,
@@ -98,6 +141,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
 
         // 配套开关 App 的跨进程指令
         let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: Notification.Name("com.dockzoom.requestStatus"), object: nil, queue: .main) { [weak self] _ in
+            self?.publishStatus()
+        }
+        dnc.addObserver(forName: Notification.Name("com.dockzoom.openSettings"), object: nil, queue: .main) { _ in
+            SettingsWindowController.shared.show(.overview)
+        }
         dnc.addObserver(forName: Notification.Name("com.dockzoom.togglePause"), object: nil, queue: .main) { [weak self] _ in
             self?.setPaused(!(self?.isPaused ?? true))
         }
@@ -112,8 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
         if !SettingsManager.shared.launchAtLoginAutoTried {
             SettingsManager.shared.launchAtLoginAutoTried = true
             if !SettingsManager.shared.launchAtLoginEnabled {
-                SettingsManager.shared.setLaunchAtLogin(true)
-                DebugLogger.shared.log("首次运行：已自动开启开机自启动")
+                if SettingsManager.shared.setLaunchAtLogin(true) {
+                    DebugLogger.shared.log("首次运行：已申请开机自启动")
+                }
             }
         }
 
@@ -134,9 +184,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
                 AccessibilityManager.shared.promptIfNeeded()
             }
             startPermissionWatch()
-            SettingsWindowController.shared.show()
+            SettingsWindowController.shared.show(.general)
         }
 
+        if showOverview && permissionTimer == nil {
+            SettingsWindowController.shared.show(.overview)
+        }
+        publishStatus()
+        UpdateChecker.shared.start()
         // 健康检查：每 30s 检查 EventTap
         healthTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             guard let self, !self.isPaused else { return }
@@ -146,16 +201,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
                     self.startMonitors()
                 }
             } else if self.permissionTimer == nil {
+                self.stopMonitors()
                 self.startPermissionWatch()
             }
         }
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard delayedStart == nil else { return false }
+        SettingsWindowController.shared.show(.overview)
+        return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        UpdateChecker.shared.protectingFiles ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        DockEventMonitor.shared.stop()
-        ShakeMonitor.shared.stop()
-        HoverEventMonitor.shared.stop()
+        delayedStart?.invalidate()
+        healthTimer?.invalidate()
+        stopMonitors()
         DebugLogger.shared.log("DockZoom 退出")
+        DebugLogger.shared.flush()
+    }
+
+    private func publishStatus() {
+        var info: [String: Any] = ["paused": isPaused, "version": kDockZoomVersion]
+        if let shortcut = SettingsManager.shared.hotkey(for: SettingsManager.pauseBundleID) {
+            info["shortcut"] = shortcut.displayString
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("com.dockzoom.status"), object: nil, userInfo: info, deliverImmediately: true
+        )
     }
 
     // MARK: - 暂停 / 恢复
@@ -165,16 +242,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
         guard paused != isPaused else { return }
         isPaused = paused
         SettingsManager.shared.paused = paused
+        publishStatus()
+        PanelModel.shared.objectWillChange.send()
         if paused {
-            DockEventMonitor.shared.stop()
-            HoverEventMonitor.shared.stop()
-            ShakeMonitor.shared.stop()
-            PreviewBarController.shared.hide()
+            stopMonitors()
             menuBar.setPausedState(true)
             DebugLogger.shared.log("已暂停使用（点击/预览/摇窗恢复系统默认）")
         } else {
             menuBar.setPausedState(false)
-            startMonitors()
+            if AccessibilityManager.shared.isActuallyWorking() { startMonitors() }
+            else { startPermissionWatch() }
             DebugLogger.shared.log("已恢复使用")
         }
     }
@@ -187,13 +264,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
         // 避免 dispatch_once 在事件泵中重入崩溃
         _ = PreviewBarController.shared
         WindowStateTracker.shared.start()
-        DockEventMonitor.shared.onClick = { app, isHelper in
-            WindowManager.shared.handleDockClick(app: app, isWeChatHelper: isHelper)
-        }
         DockEventMonitor.shared.start()
-        ShakeMonitor.shared.start()
         HotkeyManager.shared.start()
-        HoverEventMonitor.shared.start()
+        syncOptionalMonitors()
+    }
+
+    private func stopMonitors() {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        DockEventMonitor.shared.stop()
+        HoverEventMonitor.shared.stop()
+        ShakeMonitor.shared.stop()
+        WindowStateTracker.shared.stop()
+    }
+
+    private func syncOptionalMonitors() {
+        let settings = SettingsManager.shared
+        if settings.hoverPreviewEnabled { HoverEventMonitor.shared.start() }
+        else { HoverEventMonitor.shared.stop() }
+        if settings.shakeToFocusEnabled { ShakeMonitor.shared.start() }
+        else { ShakeMonitor.shared.stop() }
     }
 
     /// 权限状态自适应轮询（借鉴 DockMinimizer：未授权 1s、已授权 5s）
@@ -221,7 +311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
     /// 无权限时的明确指引弹窗
     private func showPermissionHelp() {
         DispatchQueue.main.async {
-            let alert = NSAlert()
+            guard !self.isPaused, self.permissionTimer != nil else { return }
+            let alert = DockZoomIcon.alert()
             alert.messageText = "DockZoom 需要「辅助功能」权限"
             alert.informativeText = """
             没有该权限 DockZoom 无法工作（点击拦截/悬停预览都会失效）。
@@ -244,11 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
     // MARK: - SettingsProvider
 
     func openSettings() {
-        if !AccessibilityManager.shared.isTrusted {
-            AccessibilityManager.shared.openSettings()
-            return
-        }
-        SettingsWindowController.shared.show()
+        SettingsWindowController.shared.show(.general)
     }
 
     func checkUpdates() {
@@ -258,6 +345,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SettingsProvider {
     // MARK: - 卸载准备
 
     private func prepareForUninstall() {
+        if UpdateChecker.shared.protectingFiles {
+            DistributedNotificationCenter.default().postNotificationName(
+                Notification.Name("com.dockzoom.uninstallPrepared"), object: nil,
+                userInfo: ["updating": true], deliverImmediately: true
+            )
+            return
+        }
         let success = SettingsManager.shared.setLaunchAtLogin(false)
         DistributedNotificationCenter.default().postNotificationName(
             Notification.Name("com.dockzoom.uninstallPrepared"),

@@ -24,8 +24,13 @@ make_bundle() {
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp ".build/${binary}" "$app/Contents/MacOS/${binary}"
     cp "$plist" "$app/Contents/Info.plist"
-    cp Support/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+    local icon_name
+    icon_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist")"
+    cp Support/AppIcon.icns "$app/Contents/Resources/$icon_name.icns"
     cp LICENSE "$app/Contents/Resources/LICENSE"
+    if [ "$binary" = "DockZoom" ]; then
+        cp Support/UpdatePublicKey.txt "$app/Contents/Resources/UpdatePublicKey.txt"
+    fi
     printf 'APPL????' > "$app/Contents/PkgInfo"
     if [ -n "$SIGN_IDENTITY" ]; then
         # 对外分发：Developer ID + Hardened Runtime + 时间戳，供后续 notarization。

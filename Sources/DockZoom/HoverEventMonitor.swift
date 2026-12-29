@@ -2,7 +2,7 @@
 //  HoverEventMonitor.swift
 //  DockZoom
 //
-//  Dock 图标悬停监听：mouseMoved（listenOnly，40ms 节流）→ 图标缓存命中 → 预览条。
+//  Dock 图标悬停监听：只读系统事件，鼠标静止后也能按时显示预览。
 //
 
 import Cocoa
@@ -17,23 +17,44 @@ func hoverEventTapCallback(
     return Unmanaged.passUnretained(event)
 }
 
+/// All calls happen on the main run loop. Same-icon movement does not reset the timer.
+final class HoverDelay {
+    private(set) var pid: pid_t?
+    private var work: DispatchWorkItem?
+    private let interval: TimeInterval
+
+    init(interval: TimeInterval = 0.5) { self.interval = interval }
+
+    func enter(pid: pid_t, show: @escaping () -> Void) {
+        guard pid != self.pid else { return }
+        leave()
+        self.pid = pid
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.pid == pid else { return }
+            self.work = nil
+            show()
+        }
+        work = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: item)
+    }
+
+    func leave() {
+        work?.cancel()
+        work = nil
+        pid = nil
+    }
+}
+
 final class HoverEventMonitor {
     static let shared = HoverEventMonitor()
-
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var lastHandled: TimeInterval = 0
-    /// 重入保护：回调内禁止再次进入（NSWindow 创建会泵事件，防止 dispatch_once 重入崩溃）
     private var isHandling = false
-
-    // 悬停延迟显示状态（图标上连续停留 hoverDelay 秒后才弹预览）
-    private var hoveredPID: pid_t = -1
-    private var hoverStart: TimeInterval = 0
-    private var previewShown = false
-    private let hoverDelay: TimeInterval = 0.5
+    private let delay = HoverDelay()
+    private var liveCheck: DispatchWorkItem?
 
     func start() {
-        guard eventTap == nil else { return }
+        guard SettingsManager.shared.hoverPreviewEnabled, eventTap == nil else { return }
         let mask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -64,54 +85,70 @@ final class HoverEventMonitor {
         }
         runLoopSource = nil
         eventTap = nil
+        cancel()
+    }
+
+    func cancel() {
+        delay.leave()
+        liveCheck?.cancel()
+        liveCheck = nil
+        PreviewBarController.shared.hide()
     }
 
     func handleEvent(type: CGEventType, event: CGEvent) {
-        guard type == .mouseMoved, !isHandling else { return }
-        isHandling = true
-        defer { isHandling = false }
-        guard SettingsManager.shared.hoverPreviewEnabled else {
-            PreviewBarController.shared.hide()
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
-        let now = Date().timeIntervalSince1970
-        guard now - lastHandled > 0.04 else { return }
-        lastHandled = now
-
+        guard type == .mouseMoved, !isHandling, SettingsManager.shared.hoverPreviewEnabled else { return }
         let location = event.location
-        guard let icon = DockEventMonitor.shared.hitTestIcon(at: location),
-              let app = app(for: icon) else {
-            // 离开图标：重置悬停状态，交给预览条做离开判定
-            hoveredPID = -1
-            previewShown = false
-            PreviewBarController.shared.mouseMovedOutside(point: location)
-            return
-        }
-
-        // 黑名单应用不弹预览
-        if let bundleID = app.bundleIdentifier,
-           SettingsManager.shared.shouldSkipDockHandling(bundleID: bundleID) {
-            hoveredPID = -1
-            previewShown = false
-            PreviewBarController.shared.hide()
-            return
-        }
-
-        // 换图标 → 重新计时 + 立即预取窗口（0.5s 到期瞬间出条）
-        if app.processIdentifier != hoveredPID {
-            hoveredPID = app.processIdentifier
-            hoverStart = now
-            previewShown = false
-            PreviewBarController.shared.prefetch(for: app)
-        }
-        // 连续停留满 hoverDelay 才显示
-        if !previewShown, now - hoverStart >= hoverDelay {
-            previewShown = true
-            PreviewBarController.shared.show(for: app, iconRect: icon.rect, mouse: location)
+        let dock = DockEventMonitor.shared
+        if DockPositionManager.shared.needsLiveHitTest && dock.isInDockRegion(location) {
+            // Let magnification settle. Never block a mouse event with a synchronous AX read.
+            liveCheck?.cancel()
+            let item = DispatchWorkItem { [weak self] in self?.track(at: Self.currentPoint, live: true) }
+            liveCheck = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.055, execute: item)
+        } else {
+            liveCheck?.cancel()
+            track(at: location, live: false)
         }
     }
 
-    private func app(for icon: DockIconCache.DockIcon) -> NSRunningApplication? {
-        RunningAppsCache.bestMatch(for: icon.fileURL, title: icon.title)
+    private static var currentPoint: CGPoint {
+        ScreenLocator.cgPoint(fromAppKitGlobal: NSEvent.mouseLocation)
+    }
+
+    private func track(at point: CGPoint, live: Bool) {
+        guard eventTap != nil, !isHandling else { return }
+        isHandling = true
+        defer { isHandling = false }
+        let preview = PreviewBarController.shared
+        guard let icon = DockEventMonitor.shared.hitTestIcon(at: point, liveFallback: live),
+              let app = RunningAppsCache.bestMatch(for: icon.fileURL, title: icon.title) else {
+            delay.leave()
+            preview.mouseMovedOutside(point: point)
+            return
+        }
+        if SettingsManager.shared.shouldSkipDockHandling(bundleID: app.bundleIdentifier, iconBundleID: icon.bundleID) {
+            cancel()
+            return
+        }
+        let pid = app.processIdentifier
+        guard pid != delay.pid else { return }
+        if preview.keepVisible(for: pid) {
+            delay.enter(pid: pid) {}
+            return
+        }
+        preview.hide()
+        delay.enter(pid: pid) { [weak self] in
+            guard let self, self.eventTap != nil, !app.isTerminated,
+                  SettingsManager.shared.hoverPreviewEnabled, !SettingsManager.shared.paused,
+                  let current = DockEventMonitor.shared.hitTestIcon(at: Self.currentPoint, liveFallback: true),
+                  current.fileURL == icon.fileURL,
+                  !SettingsManager.shared.shouldSkipDockHandling(bundleID: app.bundleIdentifier, iconBundleID: current.bundleID)
+            else { self?.delay.leave(); return }
+            preview.show(for: app, iconRect: current.rect)
+        }
     }
 }

@@ -4,7 +4,7 @@
 //
 
 import Foundation
-import CoreGraphics
+import AppKit
 import ServiceManagement
 
 /// 全局快捷键定义（可 Codable 持久化）
@@ -12,6 +12,25 @@ struct KeyboardShortcut: Codable, Equatable {
     var keyCode: UInt16
     var modifiers: UInt32   // CGEventFlags.rawValue
     var keyName: String = ""
+
+    private static let functionKeys: [UInt16] = [
+        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90
+    ]
+    private static let symbols: [UInt16: String] = [
+        36: "↩", 48: "⇥", 49: "空格", 51: "⌫", 117: "⌦", 115: "↖", 119: "↘",
+        116: "⇞", 121: "⇟", 123: "←", 124: "→", 125: "↓", 126: "↑"
+    ]
+
+    static func recorded(code: UInt16, flags: NSEvent.ModifierFlags, characters: String?) -> Self? {
+        let mods = flags.intersection([.command, .option, .control, .shift])
+        guard code != 53, !mods.isEmpty || functionKeys.contains(code) else { return nil }
+        return Self(keyCode: code, modifiers: UInt32(mods.rawValue), keyName: characters?.uppercased() ?? "")
+    }
+
+    func matches(_ other: Self) -> Bool {
+        keyCode == other.keyCode &&
+        HotkeyManager.carbonModifiers(from: modifiers) == HotkeyManager.carbonModifiers(from: other.modifiers)
+    }
 
     /// 显示字符串，如 ⌃A
     var displayString: String {
@@ -21,10 +40,9 @@ struct KeyboardShortcut: Codable, Equatable {
         if flags.contains(.maskAlternate) { s += "⌥" }
         if flags.contains(.maskShift) { s += "⇧" }
         if flags.contains(.maskCommand) { s += "⌘" }
+        if let i = Self.functionKeys.firstIndex(of: keyCode) { return s + "F\(i + 1)" }
+        if let symbol = Self.symbols[keyCode] { return s + symbol }
         if !keyName.isEmpty { return s + keyName }
-        if keyCode >= 118 && keyCode <= 120 {   // F1-F20：F1=122, F2=120, F3=99…（简化：显示键码）
-            return s + "F\(122 - Int(keyCode) + 1)"
-        }
         return s + "键\(keyCode)"
     }
 }
@@ -32,7 +50,7 @@ struct KeyboardShortcut: Codable, Equatable {
 final class SettingsManager {
     static let shared = SettingsManager()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     private enum Keys {
         static let blacklist = "blacklistedBundleIDs"
@@ -47,7 +65,8 @@ final class SettingsManager {
         static let logEnabled = "logEnabled"
     }
 
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         defaults.register(defaults: [
             Keys.hoverPreview: true,
             Keys.independentWindowControl: true,
@@ -87,6 +106,7 @@ final class SettingsManager {
     /// 暂停/恢复键的虚拟 bundleID
     static let pauseBundleID = "com.dockzoom.pause"
 
+    static let monitorOptionsChangedNotification = Notification.Name("DockZoomMonitorOptionsChanged")
     static let menuBarIconChangedNotification = Notification.Name("DockZoomMenuBarIconChanged")
     /// 暂停/恢复通知（菜单栏与全局快捷键触发）
     static let togglePauseNotification = Notification.Name("DockZoomTogglePause")
@@ -109,7 +129,10 @@ final class SettingsManager {
 
     var blacklistedBundleIDs: Set<String> {
         get { Set(defaults.stringArray(forKey: Keys.blacklist) ?? []) }
-        set { defaults.set(Array(newValue).sorted(), forKey: Keys.blacklist) }
+        set {
+            defaults.set(Array(newValue).sorted(), forKey: Keys.blacklist)
+            NotificationCenter.default.post(name: Self.monitorOptionsChangedNotification, object: nil)
+        }
     }
 
     func isBlacklisted(_ bundleID: String) -> Bool {
@@ -128,11 +151,15 @@ final class SettingsManager {
         blacklistedBundleIDs = set
     }
 
-    /// 所有需要跳过 Dock 处理的应用（黑名单 + 自身）
-    func shouldSkipDockHandling(bundleID: String?) -> Bool {
+    /// 图标可能来自启动壳或辅助进程。点击与悬停始终使用同一套排除规则。
+    func shouldSkipDockHandling(bundleID: String?, iconBundleID: String? = nil) -> Bool {
         guard let bundleID else { return true }
-        if bundleID == Bundle.main.bundleIdentifier { return false }
-        return isBlacklisted(bundleID)
+        let excluded = blacklistedBundleIDs
+        if let iconBundleID, excluded.contains(iconBundleID) { return true }
+        if SteamHandler.handles(bundleID) {
+            return excluded.contains(SteamHandler.mainBundleID) || excluded.contains(SteamHandler.helperBundleID)
+        }
+        return excluded.contains(bundleID)
     }
 
     // MARK: - 快捷键
@@ -162,11 +189,24 @@ final class SettingsManager {
         hotkeyBindings = bindings
     }
 
+    var automaticUpdates: Bool {
+        get { defaults.bool(forKey: "automaticUpdates") }
+        set { defaults.set(newValue, forKey: "automaticUpdates") }
+    }
+
+    var panelAppearance: PanelAppearance {
+        get { PanelAppearance(rawValue: defaults.string(forKey: "panelAppearance") ?? "") ?? .system }
+        set { defaults.set(newValue.rawValue, forKey: "panelAppearance") }
+    }
+
     // MARK: - 功能开关
 
     var hoverPreviewEnabled: Bool {
         get { defaults.bool(forKey: Keys.hoverPreview) }
-        set { defaults.set(newValue, forKey: Keys.hoverPreview) }
+        set {
+            defaults.set(newValue, forKey: Keys.hoverPreview)
+            NotificationCenter.default.post(name: Self.monitorOptionsChangedNotification, object: nil)
+        }
     }
     var enableIndependentWindowControl: Bool {
         get { defaults.bool(forKey: Keys.independentWindowControl) }
@@ -186,7 +226,10 @@ final class SettingsManager {
     }
     var shakeToFocusEnabled: Bool {
         get { defaults.bool(forKey: Keys.shakeToFocus) }
-        set { defaults.set(newValue, forKey: Keys.shakeToFocus) }
+        set {
+            defaults.set(newValue, forKey: Keys.shakeToFocus)
+            NotificationCenter.default.post(name: Self.monitorOptionsChangedNotification, object: nil)
+        }
     }
     var menuBarIconVisible: Bool {
         get { defaults.bool(forKey: Keys.menuBarIconVisible) }
@@ -197,13 +240,16 @@ final class SettingsManager {
     }
     var logEnabled: Bool {
         get { defaults.bool(forKey: Keys.logEnabled) }
-        set { defaults.set(newValue, forKey: Keys.logEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.logEnabled)
+            DebugLogger.shared.enabled = newValue
+        }
     }
 
     // MARK: - 开机启动
 
     var launchAtLoginEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
+        SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval
     }
 
     /// 首次运行自动开启开机自启（只自动一次，之后尊重用户设置）

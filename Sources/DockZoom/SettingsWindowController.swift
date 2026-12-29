@@ -1,419 +1,322 @@
-//
-//  SettingsWindowController.swift
-//  DockZoom
-//  设置面板：SwiftUI 六标签页（通用 / 预览 / 黑名单 / 快捷键 / 权限 / 关于）
-//
-
 import AppKit
 import SwiftUI
-import Combine
 import UniformTypeIdentifiers
 
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private init() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 460),
-            styleMask: [.titled, .closable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "DockZoom 设置"
+        let size = NSSize(width: 814, height: 590)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = "DockZoom"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: SettingsRootView(model: .shared))
+        host.sizingOptions = []
+        window.contentView = host
+        window.setFrame(NSRect(origin: .zero, size: size), display: false)
         window.center()
-        window.contentView = NSHostingView(rootView: SettingsRootView())
         super.init(window: window)
+        window.delegate = self
     }
 
-    required init?(coder: NSCoder) {
-        // 支持窗口恢复解码（系统恢复设置窗口时不能崩溃）
-        super.init(coder: coder)
-    }
+    required init?(coder: NSCoder) { fatalError("No storyboard") }
 
-    func show() {
-        showWindow(nil)
+    func show(_ tab: PanelTab = .overview) {
+        PanelModel.shared.tab = tab
+        PanelModel.shared.setVisible(true, popover: false)
+        window?.deminiaturize(nil)
         NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        PanelModel.shared.setVisible(false, popover: false)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        PanelModel.shared.setVisible(false, popover: false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        PanelModel.shared.setVisible(true, popover: false)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        PanelModel.shared.refresh()
     }
 }
-
-// MARK: - 根视图
 
 struct SettingsRootView: View {
-    var body: some View {
-        TabView {
-            GeneralTab().tabItem { Label("通用", systemImage: "gearshape") }
-            PreviewTab().tabItem { Label("预览", systemImage: "rectangle.3.group") }
-            BlacklistTab().tabItem { Label("黑名单", systemImage: "nosign") }
-            HotkeyTab().tabItem { Label("快捷键", systemImage: "command") }
-            PermissionTab().tabItem { Label("权限", systemImage: "lock.shield") }
-            AboutTab().tabItem { Label("关于", systemImage: "info.circle") }
-        }
-        .padding(8)
-    }
-}
-
-// MARK: - 通用
-
-struct GeneralTab: View {
-    @State private var launchAtLogin = SettingsManager.shared.launchAtLoginEnabled
-    @State private var menuBarIcon = SettingsManager.shared.menuBarIconVisible
-    @State private var shakeToFocus = SettingsManager.shared.shakeToFocusEnabled
-    @State private var logEnabled = SettingsManager.shared.logEnabled
+    @ObservedObject var model: PanelModel
 
     var body: some View {
-        Form {
-            Section("启动") {
-                Toggle("开机自动启动", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _ in SettingsManager.shared.setLaunchAtLogin(launchAtLogin) }
-            }
-            Section("行为") {
-                Toggle("显示菜单栏图标", isOn: $menuBarIcon)
-                    .onChange(of: menuBarIcon) { _ in SettingsManager.shared.menuBarIconVisible = menuBarIcon }
-                Toggle("摇窗聚焦（按住窗口摇晃最小化其它窗口）", isOn: $shakeToFocus)
-                    .onChange(of: shakeToFocus) { _ in SettingsManager.shared.shakeToFocusEnabled = shakeToFocus }
-                Toggle("写入调试日志", isOn: $logEnabled)
-                    .onChange(of: logEnabled) { _ in
-                        SettingsManager.shared.logEnabled = logEnabled
-                        DebugLogger.shared.enabled = logEnabled
-                    }
-            }
-            Section("维护") {
-                Button("检查更新") { UpdateChecker.shared.check(manual: true) }
-                Button("打开日志目录") { DebugLogger.shared.openLogDirectory() }
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
-
-// MARK: - 预览
-
-struct PreviewTab: View {
-    @State private var hover = SettingsManager.shared.hoverPreviewEnabled
-    @State private var independent = SettingsManager.shared.enableIndependentWindowControl
-    @State private var original = SettingsManager.shared.enableOriginalPreview
-    @State private var focus = SettingsManager.shared.enableFocusPreview
-    @State private var stays = SettingsManager.shared.previewStaysVisible
-
-    var body: some View {
-        Form {
-            Section("悬停预览") {
-                Toggle("悬停 Dock 图标显示窗口预览", isOn: $hover)
-                    .onChange(of: hover) { _ in SettingsManager.shared.hoverPreviewEnabled = hover }
-                Toggle("预览条保持显示（离开图标不立即收起）", isOn: $stays)
-                    .onChange(of: stays) { _ in SettingsManager.shared.previewStaysVisible = stays }
-                Toggle("子窗口独立控制（点击缩略图最小化/恢复单个窗口）", isOn: $independent)
-                    .onChange(of: independent) { _ in SettingsManager.shared.enableIndependentWindowControl = independent }
-            }
-            Section("高级预览（计划功能）") {
-                Toggle("原位预览", isOn: $original)
-                    .onChange(of: original) { _ in SettingsManager.shared.enableOriginalPreview = original }
-                Toggle("聚焦预览（预览时模糊桌面其余区域）", isOn: $focus)
-                    .onChange(of: focus) { _ in SettingsManager.shared.enableFocusPreview = focus }
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
-
-// MARK: - 黑名单
-
-struct BlacklistTab: View {
-    @State private var entries: [BlacklistEntry] = loadEntries()
-
-    struct BlacklistEntry: Identifiable {
-        let id: String          // bundleID
-        let name: String
-    }
-
-    static func loadEntries() -> [BlacklistEntry] {
-        SettingsManager.shared.blacklistedBundleIDs.map { id in
-            let name = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?
-                .deletingPathExtension().lastPathComponent ?? id
-            return BlacklistEntry(id: id, name: name)
-        }.sorted { $0.name < $1.name }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("黑名单中的应用会被完全跳过：点击 Dock 图标时保持系统默认行为（适用于贴边隐藏、会拦截点击行为的特殊软件）。")
-                .font(.callout)
-                .foregroundColor(.secondary)
-            List(entries) { entry in
-                HStack {
-                    Text(entry.name)
-                    Spacer()
-                    Button("移除") {
-                        SettingsManager.shared.removeBlacklist(entry.id)
-                        entries = Self.loadEntries()
-                    }
-                }
-            }
-            HStack {
-                Button("添加应用…") { addApp() }
+        VStack(spacing: 14) {
+            HStack(spacing: 8) {
+                DockZoomBadge(size: 28)
+                Text("DockZoom").font(.system(size: 14, weight: .semibold))
                 Spacer()
+                PanelSegments(selection: $model.tab)
+                Spacer()
+                PanelIconButton("arrow.clockwise", "刷新窗口和权限") { model.refresh() }
+                    .disabled(model.refreshing || (model.tab != .overview && model.tab != .general))
+                PanelIconButton("gearshape", "通用设置") { model.tab = .general }
+                    .keyboardShortcut(",", modifiers: .command)
             }
+            .padding(.leading, 72)
+            .frame(height: 33)
+            Group {
+                switch model.tab {
+                case .overview: OverviewTab(model: model)
+                case .general: GeneralTab(model: model)
+                case .shortcuts: ShortcutTab(model: model)
+                case .excluded: ExcludedTab(model: model)
+                case .about: AboutTab(model: model)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .padding(8)
+        .padding(.top, 10)
+        .padding([.horizontal, .bottom], 18)
+        .frame(width: 814, height: 590)
+        .background(PanelSurface())
+        .ignoresSafeArea()
+        .preferredColorScheme(model.appearance.scheme)
+    }
+}
+
+private struct GeneralTab: View {
+    @ObservedObject var model: PanelModel
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            options
+        }
     }
 
-    private func addApp() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.application]
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.prompt = "加入黑名单"
-        if panel.runModal() == .OK, let url = panel.url,
-           let bundle = Bundle(url: url), let id = bundle.bundleIdentifier {
-            SettingsManager.shared.addBlacklist(id)
-            entries = Self.loadEntries()
+    private var options: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(spacing: 12) {
+                PanelCard {
+                    VStack(alignment: .leading, spacing: 9) {
+                        PanelHeading(title: "启动与外观")
+                        PanelSwitch(icon: "power", title: "登录时启动", isOn: model.loginBinding)
+                        if let error = model.loginError {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        }
+                        Divider()
+                        PanelSwitch(icon: "menubar.rectangle", title: "显示菜单栏图标",
+                                    hint: "隐藏后，双击 DockZoom 仍可打开总览。", isOn: model.binding(\.menuBarIconVisible))
+                        Divider()
+                        HStack {
+                            Label("外观", systemImage: "circle.lefthalf.filled")
+                            Spacer()
+                            PanelSegments(selection: $model.appearance)
+                        }
+                    }
+                }
+                PanelCard {
+                    VStack(alignment: .leading, spacing: 9) {
+                        PanelHeading(title: "窗口操作")
+                        PanelSwitch(icon: "waveform.path", title: "摇窗聚焦",
+                                    hint: "拖动窗口左右摇晃，收起其他窗口。再摇一次恢复。",
+                                    isOn: model.binding(\.shakeToFocusEnabled))
+                        Divider()
+                        PanelSwitch(icon: "rectangle.stack", title: "悬停预览",
+                                    hint: "在 Dock 图标上停留半秒后显示窗口。", isOn: model.binding(\.hoverPreviewEnabled))
+                        Divider()
+                        Group {
+                            PanelSwitch(icon: "timer", title: "延长预览停留时间", isOn: model.binding(\.previewStaysVisible))
+                            PanelSwitch(icon: "macwindow", title: "单独控制窗口",
+                                        hint: "开启后，点击预览可收起或恢复单个窗口。",
+                                        isOn: model.binding(\.enableIndependentWindowControl))
+                        }.disabled(!model.settings.hoverPreviewEnabled)
+                    }
+                }
+            }
+            VStack(spacing: 12) {
+                PanelCard {
+                    VStack(alignment: .leading, spacing: 14) {
+                        PanelHeading(title: "系统权限")
+                        access("辅助功能", detail: model.snapshot.trusted && !model.snapshot.working
+                               ? "系统已授权，但暂时无法读取 Dock。请检查授权或重新勾选。"
+                               : "用于识别 Dock 点击和操作窗口。", granted: model.snapshot.working,
+                               request: { AccessibilityManager.shared.promptIfNeeded() },
+                               open: { AccessibilityManager.shared.openSettings() })
+                        Divider()
+                        access("屏幕录制", detail: "仅在显示缩略图时需要。关闭后仍可使用窗口标题。",
+                               granted: model.snapshot.screenAccess,
+                               request: { ScreenCaptureManager.shared.requestPermission() },
+                               open: { ScreenCaptureManager.shared.openPermissionSettings() })
+                    }
+                }
+                PanelCard {
+                    VStack(alignment: .leading, spacing: 9) {
+                        UpdateControls()
+                        Divider()
+                        PanelSwitch(icon: "doc.text", title: "写入本地日志",
+                                    hint: "记录应用名、操作和错误，便于排查问题。",
+                                    isOn: model.binding(\.logEnabled))
+                        Button("打开日志文件夹") { DebugLogger.shared.openLogDirectory() }
+                            .buttonStyle(PanelButton())
+                    }
+                }
+            }.frame(width: 336)
+        }
+    }
+
+    private func access(_ title: String, detail: String, granted: Bool,
+                        request: @escaping () -> Void, open: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title).font(.system(size: 13, weight: .medium))
+                Spacer()
+                StatusDot(color: granted ? PanelInk.ok : .secondary)
+                Text(granted ? "可用" : "未就绪").font(PanelInk.caption).foregroundStyle(.secondary)
+            }
+            Text(detail).font(PanelInk.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if !granted { Button("请求授权", action: request) }
+                Button("打开系统设置", action: open)
+            }.buttonStyle(PanelButton())
         }
     }
 }
 
-// MARK: - 快捷键
+struct UpdateControls: View {
+    @ObservedObject private var updater = UpdateChecker.shared
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            PanelHeading(title: "更新与诊断", detail: "v\(kDockZoomVersion)")
+            PanelSwitch(icon: "arrow.triangle.2.circlepath", title: "自动更新到最新正式版",
+                        hint: "每天检查，验证通过后安装并重启 DockZoom。",
+                        isOn: Binding(get: { updater.automatic }, set: updater.setAutomatic))
+                .disabled(updater.installing)
+            HStack(spacing: 6) {
+                Button("检查更新") { updater.check(manual: true) }
+                    .buttonStyle(PanelButton()).disabled(updater.busy)
+                VStack(alignment: .leading, spacing: 2) {
+                    if !updater.status.isEmpty {
+                        Text(updater.status).lineLimit(2).help(updater.status)
+                    }
+                    if let date = updater.lastCheck {
+                        Text("上次检查 \(date.formatted(.dateTime.month().day().hour().minute()))")
+                    }
+                }.font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
 
-final class AppHotkeyRow: Identifiable, ObservableObject {
-    let id = UUID()
-    let bundleID: String
+struct NamedApplication: Identifiable {
+    let id: String
     let name: String
-    @Published var shortcut: KeyboardShortcut?
-    @Published var recording = false
+    let url: URL?
 
-    init(bundleID: String, name: String, shortcut: KeyboardShortcut?) {
-        self.bundleID = bundleID
-        self.name = name
-        self.shortcut = shortcut
+    init(id: String) {
+        self.id = id
+        let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+        url = app
+        name = app.map { FileManager.default.displayName(atPath: $0.path) as NSString }?.deletingPathExtension ?? id
     }
 }
 
-struct HotkeyTab: View {
-    @State private var bossKey = SettingsManager.shared.hotkey(for: SettingsManager.bossKeyBundleID)
-    @State private var recordingBoss = false
-    @State private var pauseKey = SettingsManager.shared.hotkey(for: SettingsManager.pauseBundleID)
-    @State private var recordingPause = false
-    @State private var rows: [AppHotkeyRow] = loadAppRows()
-
-    static func loadAppRows() -> [AppHotkeyRow] {
-        var seen = Set<String>()
-        var rows: [AppHotkeyRow] = []
-        for app in RunningAppsCache.shared.apps() where app.activationPolicy == .regular {
-            guard let bundleID = app.bundleIdentifier, !seen.contains(bundleID) else { continue }
-            seen.insert(bundleID)
-            rows.append(AppHotkeyRow(
-                bundleID: bundleID,
-                name: app.localizedName ?? bundleID,
-                shortcut: SettingsManager.shared.hotkey(for: bundleID)
-            ))
-        }
-        return rows.sorted { $0.name < $1.name }
-    }
-
+private struct ExcludedTab: View {
+    @ObservedObject var model: PanelModel
+    @State private var entries: [NamedApplication] = []
+    @State private var error: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Form {
-                Section("一键最小化所有窗口（老板键）") {
-                    HStack {
-                        Text("老板键")
-                        Spacer()
-                        ShortcutRecorder(shortcut: $bossKey, recording: $recordingBoss) { newValue in
-                            SettingsManager.shared.setHotkey(newValue, for: SettingsManager.bossKeyBundleID)
-                            HotkeyManager.shared.reapply()
+        PanelCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("排除应用").font(PanelInk.title)
+                        Text("保留系统的 Dock 点击行为，并关闭这些应用的悬停预览。")
+                            .font(PanelInk.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(action: add) { Label("添加应用", systemImage: "plus") }.buttonStyle(PanelButton())
+                }
+                Divider()
+                if let error { Text(error).foregroundStyle(.orange) }
+                if entries.isEmpty {
+                    VStack(spacing: 9) {
+                        Image(systemName: "app.dashed").font(.system(size: 29))
+                        Text("还没有排除的应用")
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity).foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(entries) { app in
+                                HStack(spacing: 12) {
+                                    AppBadge(url: app.url, size: 30)
+                                    Text(app.name).lineLimit(1)
+                                    Text(app.id).font(PanelInk.mono).foregroundStyle(.secondary).lineLimit(1)
+                                    Spacer()
+                                    Button("移除") {
+                                        model.settings.removeBlacklist(app.id)
+                                        reload()
+                                    }.buttonStyle(PanelButton())
+                                }
+                                Divider()
+                            }
                         }
                     }
                 }
-                Section("暂停 / 恢复使用（默认 ⌃⌥⇧⌘F13，几乎不可能误触）") {
-                    HStack {
-                        Text("暂停键")
-                        Spacer()
-                        ShortcutRecorder(shortcut: $pauseKey, recording: $recordingPause) { newValue in
-                            SettingsManager.shared.setHotkey(newValue, for: SettingsManager.pauseBundleID)
-                            HotkeyManager.shared.reapply()
-                        }
-                    }
-                }
             }
-            .frame(height: 170)
-            .formStyle(.grouped)
+        }.onAppear { reload() }
+    }
 
-            Text("应用快捷键：按一次唤出，再按一次隐藏（当前运行的应用）")
-                .font(.callout)
-                .foregroundColor(.secondary)
-            List(rows) { row in
-                AppHotkeyRowView(row: row)
+    private func reload() {
+        entries = model.settings.blacklistedBundleIDs.map(NamedApplication.init)
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func add() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.prompt = "排除"
+        guard panel.runModal() == .OK else { return }
+        error = nil
+        for url in panel.urls {
+            guard let id = Bundle(url: url)?.bundleIdentifier else {
+                error = "无法识别 \(url.lastPathComponent) 的应用标识。"
+                continue
             }
-            Button("刷新应用列表") {
-                rows = Self.loadAppRows()
-                HotkeyManager.shared.reapply()
-            }
+            model.settings.addBlacklist(id)
         }
-        .padding(8)
+        reload()
     }
 }
 
-struct AppHotkeyRowView: View {
-    @ObservedObject var row: AppHotkeyRow
+private struct AboutTab: View {
+    @ObservedObject var model: PanelModel
 
     var body: some View {
-        HStack {
-            Text(row.name)
-            Spacer()
-            ShortcutRecorder(shortcut: $row.shortcut, recording: $row.recording) { newValue in
-                SettingsManager.shared.setHotkey(newValue, for: row.bundleID)
-                HotkeyManager.shared.reapply()
-            }
+        PanelCard {
+            VStack(spacing: 15) {
+                Spacer()
+                DockZoomBadge(size: 102)
+                Text("DockZoom").font(.system(size: 25, weight: .semibold, design: .rounded))
+                Text("v\(kDockZoomVersion)").font(PanelInk.mono).foregroundStyle(.secondary)
+                Text("点击 Dock 图标收起窗口，再点一次恢复。")
+                    .font(.system(size: 14))
+                HStack(spacing: 10) {
+                    Button("检查更新") { UpdateChecker.shared.check(manual: true) }
+                    Button("项目主页 ↗") { NSWorkspace.shared.open(URL(string: "https://github.com/Namelessying/DockZoom")!) }
+                    Button("退出 DockZoom") { NSApp.terminate(nil) }
+                }.buttonStyle(PanelButton())
+                Spacer()
+                Text("© 2026 DockZoom   ·   MITNC-1.0").font(PanelInk.mono)
+                Text("设计与功能参考   Token Monitor  ·  DockMinimize  ·  GetBackMyWindows  ·  DockMinimizer  ·  DockDoor  ·  alt-tab-macos")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity)
         }
-    }
-}
-
-/// 录制式快捷键控件
-struct ShortcutRecorder: NSViewRepresentable {
-    @Binding var shortcut: KeyboardShortcut?
-    @Binding var recording: Bool
-    var onRecord: (KeyboardShortcut?) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(title: "", target: context.coordinator, action: #selector(Coordinator.clicked(_:)))
-        button.bezelStyle = .rounded
-        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return button
-    }
-
-    func updateNSView(_ button: NSButton, context: Context) {
-        let title: String
-        if recording {
-            title = "按下快捷键… (ESC 取消)"
-        } else if let s = shortcut {
-            title = s.displayString
-        } else {
-            title = "未设置"
-        }
-        button.title = title
-    }
-
-    final class Coordinator: NSObject {
-        var parent: ShortcutRecorder
-        private var monitor: Any?
-
-        init(_ parent: ShortcutRecorder) { self.parent = parent }
-
-        @objc func clicked(_ sender: NSButton) {
-            if parent.recording {
-                parent.recording = false
-                stopMonitor()
-            } else {
-                parent.recording = true
-                startMonitor()
-            }
-        }
-
-        private func startMonitor() {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self else { return event }
-                if event.keyCode == 53 {   // ESC：取消
-                    self.parent.recording = false
-                    self.stopMonitor()
-                    return nil
-                }
-                let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-                // 无修饰键时只允许功能键（F1-F20 的 Unicode 私有区段），防止误绑普通按键
-                let chars = event.charactersIgnoringModifiers?.unicodeScalars.first?.value ?? 0
-                let isFunctionKey = chars >= 0xF700 && chars <= 0xF8FF
-                guard !mods.isEmpty || isFunctionKey else {
-                    return event
-                }
-                let shortcut = KeyboardShortcut(
-                    keyCode: event.keyCode,
-                    modifiers: UInt32(mods.rawValue),
-                    keyName: event.charactersIgnoringModifiers?.uppercased() ?? ""
-                )
-                self.parent.onRecord(shortcut)
-                self.parent.recording = false
-                self.stopMonitor()
-                return nil
-            }
-        }
-
-        private func stopMonitor() {
-            if let m = monitor {
-                NSEvent.removeMonitor(m)
-                monitor = nil
-            }
-        }
-    }
-}
-
-// MARK: - 权限
-
-struct PermissionTab: View {
-    @State private var axTrusted = AXIsProcessTrusted()
-    @State private var axWorking = AccessibilityManager.shared.isActuallyWorking()
-    @State private var screenCapture = CGPreflightScreenCaptureAccess()
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
-    var body: some View {
-        Form {
-            Section("辅助功能（必需：监听 Dock 点击 + 控制窗口）") {
-                Label(statusText, systemImage: axWorking ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .foregroundColor(axWorking ? .green : .red)
-                HStack {
-                    Button("请求权限") { AccessibilityManager.shared.promptIfNeeded() }
-                    Button("打开系统设置") { AccessibilityManager.shared.openSettings() }
-                }
-                Text("若列表里已勾选 DockZoom 但仍显示未授权（升级后常见）：在列表中选中 DockZoom 点「-」移除，再点「+」重新添加，或先取消勾选再重新勾选。")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            Section("屏幕录制（可选：悬停预览的窗口缩略图）") {
-                Label(screenCapture ? "已授权" : "未授权", systemImage: screenCapture ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .foregroundColor(screenCapture ? .green : .red)
-                HStack {
-                    Button("请求权限") { ScreenCaptureManager.shared.requestPermission() }
-                    Button("打开系统设置") { ScreenCaptureManager.shared.openPermissionSettings() }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .onReceive(timer) { _ in
-            axTrusted = AXIsProcessTrusted()
-            axWorking = AccessibilityManager.shared.isActuallyWorking()
-            screenCapture = CGPreflightScreenCaptureAccess()
-        }
-    }
-
-    private var statusText: String {
-        if axWorking { return "已授权且可用" }
-        if axTrusted { return "已信任但 AX 调用失败" }
-        return "未授权"
-    }
-}
-
-// MARK: - 关于
-
-struct AboutTab: View {
-    private var version: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? kDockZoomVersion
-    }
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "dock.rectangle")
-                .font(.system(size: 48))
-                .foregroundColor(.accentColor)
-            Text("DockZoom").font(.title.bold())
-            Text("版本 \(version)")
-                .font(.callout)
-                .foregroundColor(.secondary)
-            Text("点击 Dock 图标最小化/恢复窗口，保留苹果原生 genie 动画；适配微信、Finder 等特殊应用；支持悬停预览、摇窗聚焦、全局快捷键。")
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-            Text("参考项目：oidd/DockMinimize (MIT)、Avi7ii/GetBackMyWindows (MIT)、JackTonyMa/DockMinimizer、DockDoor、alt-tab-macos")
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

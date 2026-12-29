@@ -34,6 +34,7 @@ final class AccessibilityManager {
             return false
         }
         let dockRef = AXUIElementCreateApplication(dock.processIdentifier)
+        AXUIElementSetMessagingTimeout(dockRef, 0.25)
         var value: AnyObject?
         let result = AXUIElementCopyAttributeValue(dockRef, kAXChildrenAttribute as CFString, &value)
         return result == .success

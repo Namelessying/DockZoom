@@ -23,12 +23,6 @@ final class WindowManager {
     private let recentClickInterval: TimeInterval = 1.5
     private let rememberedWindowInterval: TimeInterval = 8.0
 
-    enum Source {
-        case dockClick
-        case hotkey
-        case shake
-    }
-
     // MARK: - 入口
 
     /// 点击 Dock 图标的总入口；返回 true 表示已接管（吞事件）
@@ -75,24 +69,29 @@ final class WindowManager {
 
     /// 快捷键唤出/隐藏（跳过黑名单；未运行则启动）
     func toggleViaHotkey(bundleID: String) {
-        let apps = RunningAppsCache.shared.apps()
-        guard let app = apps.first(where: { $0.bundleIdentifier == bundleID }) else {
-            openApplication(bundleID: bundleID)
-            return
-        }
-        if app.isHidden {
-            workQueue.async {
+        workQueue.async {
+            guard let app = RunningAppsCache.runningTarget(for: bundleID) else {
+                self.openApplication(bundleID: bundleID)
+                return
+            }
+            if SteamHandler.handles(app.bundleIdentifier) {
+                let action = WindowStateTracker.shared.quickAction(for: app)
+                SteamHandler.decide(app: app, action: action == .none ? .unhideActivate : action)
+                return
+            }
+            if app.isHidden {
                 app.unhide()
                 app.activate()
+                WindowStateTracker.shared.refreshNow(for: app)
+                return
             }
-            return
-        }
-        let windows = service.windows(for: app)
-        let visible = service.visibleStandardWindows(windows)
-        if app.isActive && !visible.isEmpty {
-            workQueue.async { self.minimize(windows: visible, app: app) }
-        } else {
-            workQueue.async { self.restoreAll(windows: windows, app: app) }
+            let windows = self.service.windows(for: app)
+            let visible = self.service.visibleStandardWindows(windows)
+            if app.isActive && !visible.isEmpty && !self.wasRecentlyMinimized(app) {
+                self.minimize(windows: visible, app: app)
+            } else {
+                self.restoreAll(windows: windows, app: app)
+            }
         }
     }
 
@@ -102,17 +101,28 @@ final class WindowManager {
     }
 
     /// 预览条卡片点击：单窗口最小化/恢复切换（独立窗口控制）
-    func toggleWindow(windowId: CGWindowID, app: NSRunningApplication) {
+    func toggleWindow(windowId: CGWindowID, app: NSRunningApplication, completion: @escaping () -> Void) {
         workQueue.async {
-            let windows = self.service.windows(for: app)
-            guard let w = windows.first(where: { $0.windowId == windowId }) else { return }
-            let isMinimized = self.service.axGet(w.axElement, kAXMinimizedAttribute).1 as? Bool ?? false
-            if isMinimized {
-                _ = AXUIElementSetAttributeValue(w.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                _ = AXUIElementPerformAction(w.axElement, kAXRaiseAction as CFString)
+            defer {
+                self.service.invalidateWindowCache()
+                WindowStateTracker.shared.refreshAfterWindowTransition(for: app)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: completion)
+            }
+            guard !app.isTerminated, !SettingsManager.shared.paused,
+                  let window = self.service.windows(for: app).first(where: { $0.windowId == windowId }) else { return }
+            let restore = window.isMinimized || !SettingsManager.shared.enableIndependentWindowControl
+            if window.isMinimized || !restore {
+                let err = AXUIElementSetAttributeValue(window.axElement, kAXMinimizedAttribute as CFString,
+                                                       restore ? kCFBooleanFalse : kCFBooleanTrue)
+                guard err == .success else {
+                    DebugLogger.shared.log("预览操作失败: windowId=\(windowId) (\(err))")
+                    return
+                }
+            }
+            if restore {
+                if app.isHidden { app.unhide() }
                 app.activate()
-            } else {
-                _ = AXUIElementSetAttributeValue(w.axElement, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(window.axElement, kAXRaiseAction as CFString)
             }
         }
     }
@@ -137,69 +147,35 @@ final class WindowManager {
 
     /// 摇窗聚焦快照（恢复用）
     private var shakeSnapshot: [(window: WindowThumbnailService.WindowInfo, app: NSRunningApplication)] = []
-    private let snapshotLock = NSLock()
 
-    /// 摇窗触发：有快照 → 恢复；无快照 → 最小化其它窗口并存快照
+    /// Only restore successful minimizations from this gesture. Do not unhide apps
+    /// the user hid afterwards or activate every app in an arbitrary order.
     func handleShake(shakenWindow: (pid: pid_t, windowId: CGWindowID)) {
-        // 有快照 → 恢复
-        snapshotLock.lock()
-        if !shakeSnapshot.isEmpty {
-            let snapshot = shakeSnapshot
-            shakeSnapshot = []
-            snapshotLock.unlock()
-            restoreSnapshot(snapshot)
-            return
-        }
-        snapshotLock.unlock()
-
-        // 枚举放到后台队列（AX 调用可能阻塞，不能在事件回调主线程做）
         workQueue.async {
-            var others: [(window: WindowThumbnailService.WindowInfo, app: NSRunningApplication)] = []
-            for app in RunningAppsCache.shared.apps() where app.activationPolicy == .regular {
-                let windows = self.service.windows(for: app)
-                let visible = self.service.visibleStandardWindows(windows)
-                for w in visible {
-                    if app.processIdentifier == shakenWindow.pid && w.windowId == shakenWindow.windowId {
-                        continue   // 保留被摇晃的窗口
+            guard !SettingsManager.shared.paused, SettingsManager.shared.shakeToFocusEnabled else { return }
+            defer { self.service.invalidateWindowCache() }
+            if !self.shakeSnapshot.isEmpty {
+                var count = 0
+                for item in self.shakeSnapshot where !item.app.isTerminated && !item.app.isHidden {
+                    guard self.service.axGet(item.window.axElement, kAXMinimizedAttribute).1 as? Bool == true else { continue }
+                    if AXUIElementSetAttributeValue(item.window.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+                        count += 1
                     }
-                    others.append((window: w, app: app))
+                }
+                self.shakeSnapshot.removeAll()
+                DebugLogger.shared.log("摇窗聚焦：已恢复 \(count) 个窗口")
+                return
+            }
+            for app in RunningAppsCache.shared.apps() where app.activationPolicy == .regular && !app.isHidden {
+                let windows = self.service.windows(for: app)
+                for window in self.service.visibleStandardWindows(windows) {
+                    if app.processIdentifier == shakenWindow.pid && window.windowId == shakenWindow.windowId { continue }
+                    if AXUIElementSetAttributeValue(window.axElement, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success {
+                        self.shakeSnapshot.append((window: window, app: app))
+                    }
                 }
             }
-            guard !others.isEmpty else { return }
-
-            for item in others {
-                _ = AXUIElementSetAttributeValue(
-                    item.window.axElement, kAXMinimizedAttribute as CFString, kCFBooleanTrue
-                )
-            }
-            self.snapshotLock.lock()
-            self.shakeSnapshot = others
-            self.snapshotLock.unlock()
-            DebugLogger.shared.log("摇窗聚焦：已最小化 \(others.count) 个其它窗口")
-        }
-    }
-
-    private func restoreSnapshot(
-        _ snapshot: [(window: WindowThumbnailService.WindowInfo, app: NSRunningApplication)]
-    ) {
-        workQueue.async {
-            // 先按应用 unhide + 激活
-            var apps: [pid_t: NSRunningApplication] = [:]
-            for item in snapshot {
-                apps[item.app.processIdentifier] = item.app
-            }
-            for (_, app) in apps {
-                if app.isHidden { app.unhide() }
-                app.activate()
-            }
-            // 逐个反最小化
-            for item in snapshot {
-                _ = AXUIElementSetAttributeValue(
-                    item.window.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse
-                )
-                Thread.sleep(forTimeInterval: 0.03)
-            }
-            DebugLogger.shared.log("摇窗聚焦：已恢复 \(snapshot.count) 个窗口")
+            DebugLogger.shared.log("摇窗聚焦：已最小化 \(self.shakeSnapshot.count) 个其它窗口")
         }
     }
 
@@ -229,29 +205,23 @@ final class WindowManager {
             "AX窗口=\(windows.count) 可见=\(visible.count) 最小化=\(minimized.count) CG可见=\(cgVisibleCount) → \(action)"
         )
 
+        // handleDockClick already runs on the window queue. Keep decision and AX
+        // action together so that a subsequent click observes the completed state.
         switch action {
         case .unhideActivate:
-            workQueue.async {
-                app.unhide()
-                app.activate()
-                WindowStateTracker.shared.refreshNow(for: app)
-            }
+            app.unhide()
+            app.activate()
+            WindowStateTracker.shared.refreshNow(for: app)
         case .minimize:
-            workQueue.async { self.minimize(windows: visible, app: app) }
+            minimize(windows: visible, app: app)
         case .restore:
-            workQueue.async { self.restoreAll(windows: windows, app: app) }
+            restoreAll(windows: windows, app: app)
         case .hideFallback:
-            // 仅当前台应用不暴露 AX 窗口时才隐藏。后台 Steam 必须先激活，
-            // 否则一次“打开”点击会被错误解释成隐藏。
-            workQueue.async {
-                app.hide()
-                WindowStateTracker.shared.refreshNow(for: app)
-            }
+            app.hide()
+            WindowStateTracker.shared.refreshNow(for: app)
         case .activate:
-            workQueue.async {
-                app.activate()
-                WindowStateTracker.shared.refreshNow(for: app)
-            }
+            app.activate()
+            WindowStateTracker.shared.refreshNow(for: app)
         }
         return true
     }
@@ -272,11 +242,12 @@ final class WindowManager {
             Thread.sleep(forTimeInterval: 1.0)
         }
 
-        var failures = 0
+        var succeeded: [WindowThumbnailService.WindowInfo] = []
         for (index, w) in windows.enumerated() {
             let err = AXUIElementSetAttributeValue(w.axElement, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-            if err != .success {
-                failures += 1
+            if err == .success {
+                succeeded.append(w)
+            } else {
                 DebugLogger.shared.log("AX 最小化失败: windowId=\(w.windowId) (\(err))")
             }
             // 给 Dock 的 genie/scale 动画留出启动间隔，避免多窗口连续请求互相打断。
@@ -284,21 +255,15 @@ final class WindowManager {
                 Thread.sleep(forTimeInterval: 0.08)
             }
         }
-        if failures == windows.count && !windows.isEmpty {
-            DebugLogger.shared.log("\(app.localizedName ?? "?") 全部窗口 AX 最小化失败，走降级链")
+        // Hiding an entire app after partial success strands the windows that
+        // already minimized. Preserve them for the next click and leave failures visible.
+        if DockDecision.canHideAfterFailure(bundleID: app.bundleIdentifier,
+                                           attempted: windows.count, succeeded: succeeded.count) {
             fallbackMinimize(app: app)
-        } else if failures > 0 {
-            // 部分失败：等待动画后确认是否仍有可见窗口，有则整应用隐藏兜底
-            Thread.sleep(forTimeInterval: 0.4)
-            let remaining = service.visibleStandardWindows(service.windows(for: app))
-            if !remaining.isEmpty {
-                DebugLogger.shared.log("部分窗口最小化失败，剩余 \(remaining.count) 个 → hide 兜底")
-                app.hide()
-            }
-        } else {
-            rememberMinimized(windows, for: app)
-            DebugLogger.shared.log("最小化完成: \(app.localizedName ?? "?") 成功=\(windows.count - failures)/\(windows.count)")
+        } else if !succeeded.isEmpty {
+            rememberMinimized(succeeded, for: app)
         }
+        DebugLogger.shared.log("最小化完成: \(app.localizedName ?? "?") 成功=\(succeeded.count)/\(windows.count)")
         // 等系统最小化动画结束后再采样，避免把过渡态写入快照。
         WindowThumbnailService.shared.invalidateWindowCache()
         WindowStateTracker.shared.refreshAfterWindowTransition(for: app)
@@ -306,6 +271,11 @@ final class WindowManager {
 
     /// 降级链：kAXHidden → hide() → 合成 ⌘M
     func fallbackMinimize(app: NSRunningApplication) {
+        guard app.bundleIdentifier != "com.apple.finder", app.isActive else { return }
+        defer {
+            service.invalidateWindowCache()
+            WindowStateTracker.shared.refreshAfterWindowTransition(for: app)
+        }
         let appRef = AXUIElementCreateApplication(app.processIdentifier)
         let err = AXUIElementSetAttributeValue(appRef, kAXHiddenAttribute as CFString, kCFBooleanTrue)
         if err == .success {
@@ -330,36 +300,44 @@ final class WindowManager {
         if app.isHidden { app.unhide() }
         app.activate()
 
-        var minimized = service.minimizedWindows(windows)
-        // App 的 AXWindows 在最小化动画中可能短暂变成空数组；保留刚刚成功
-        // 最小化的 AX 元素，也补齐动画期间暂时缺失的其它窗口。
-        let liveIDs = Set(minimized.map(\.windowId))
-        minimized.append(contentsOf: rememberedMinimizedWindows(for: app).filter {
-            !liveIDs.contains($0.windowId)
-        })
-        if minimized.isEmpty {
-            // 已经全部恢复：仅激活
-            WindowStateTracker.shared.refreshNow(for: app)
-            return
-        }
+        let remembered = rememberedMinimizedWindows(for: app)
+        let ids = DockDecision.restoreIDs(live: windows.map { ($0.windowId, $0.isMinimized) },
+                                         remembered: remembered.map(\.windowId))
+        var candidates: [CGWindowID: WindowThumbnailService.WindowInfo] = [:]
+        for w in remembered + windows { candidates[w.windowId] = w }
+        let minimized = ids.compactMap { candidates[$0] }
+        var failures: [WindowThumbnailService.WindowInfo] = []
         var restored = 0
         for (index, w) in minimized.enumerated() {
-            let error = AXUIElementSetAttributeValue(
-                w.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse
-            )
+            let error = AXUIElementSetAttributeValue(w.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             if error == .success {
                 restored += 1
                 _ = AXUIElementPerformAction(w.axElement, kAXRaiseAction as CFString)
+            } else {
+                if error != .invalidUIElement { failures.append(w) }
+                DebugLogger.shared.log("AX 恢复失败: windowId=\(w.windowId) (\(error))")
             }
-            if index < minimized.count - 1 {
-                Thread.sleep(forTimeInterval: 0.05)
+            if index < minimized.count - 1 { Thread.sleep(forTimeInterval: 0.05) }
+        }
+        // Re-resolve transient failures by ID, never by index or matching title.
+        // A closed window is not a candidate for another activate/raise.
+        if !failures.isEmpty {
+            Thread.sleep(forTimeInterval: 0.17)
+            service.invalidateWindowCache()
+            let current = service.windows(for: app)
+            failures = failures.filter { failed in
+                guard let live = current.first(where: { $0.windowId == failed.windowId }) else { return true }
+                if live.isMinimized {
+                    guard AXUIElementSetAttributeValue(live.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else { return true }
+                    _ = AXUIElementPerformAction(live.axElement, kAXRaiseAction as CFString)
+                }
+                restored += 1
+                return false
             }
         }
-        if restored > 0 {
-            clearRememberedMinimization(for: app)
+        retainRememberedMinimizations(failures.map(\.windowId), for: app)
+        if !minimized.isEmpty {
             DebugLogger.shared.log("恢复完成: \(app.localizedName ?? "?") 成功=\(restored)/\(minimized.count)")
-        } else {
-            DebugLogger.shared.log("恢复失败: \(app.localizedName ?? "?") 的 AX 窗口暂时不可用")
         }
         WindowThumbnailService.shared.invalidateWindowCache()
         WindowStateTracker.shared.refreshAfterWindowTransition(for: app)
@@ -406,10 +384,17 @@ final class WindowManager {
         return transition.windows
     }
 
-    private func clearRememberedMinimization(for app: NSRunningApplication) {
+    fileprivate func retainRememberedMinimizations(_ ids: [CGWindowID], for app: NSRunningApplication) {
         transitionLock.lock()
-        recentMinimizations.removeValue(forKey: app.processIdentifier)
-        transitionLock.unlock()
+        defer { transitionLock.unlock() }
+        let pid = app.processIdentifier
+        guard let previous = recentMinimizations[pid] else { return }
+        let retained = previous.windows.filter { ids.contains($0.windowId) }
+        if retained.isEmpty {
+            recentMinimizations.removeValue(forKey: pid)
+        } else {
+            recentMinimizations[pid] = (previous.at, retained)
+        }
     }
 
     // MARK: - 自身应用
@@ -476,14 +461,16 @@ enum FinderHandler {
         let visible = service.visibleStandardWindows(windows)
         let minimized = service.minimizedWindows(windows)
 
+        if WindowManager.shared.wasRecentlyMinimized(app) && minimized.count < 2 {
+            WindowManager.shared.restoreAll(windows: windows, app: app)
+            return true
+        }
         if app.isActive && !visible.isEmpty {
-            WindowManager.shared.async {
-                WindowManager.shared.minimize(windows: visible, app: app)
-            }
+            WindowManager.shared.minimize(windows: visible, app: app)
             return true
         }
         if visible.isEmpty && !minimized.isEmpty {
-            WindowManager.shared.async { restoreAllFinder(minimized: minimized, app: app) }
+            restoreAllFinder(minimized: minimized, app: app)
             return true
         }
         return false
@@ -493,6 +480,7 @@ enum FinderHandler {
         minimized: [WindowThumbnailService.WindowInfo],
         app: NSRunningApplication
     ) {
+        defer { WindowManager.shared.retainRememberedMinimizations([], for: app) }
         // 单窗口：直接 AX 恢复（避免 AppleScript 首次授权弹窗卡顿）
         if minimized.count <= 1 {
             app.activate()

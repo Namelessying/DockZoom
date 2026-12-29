@@ -12,21 +12,8 @@ final class ScreenCaptureManager {
     static let shared = ScreenCaptureManager()
     private init() {}
 
-    /// 缩略图内存缓存（降采样后体积小；NSCache 自动淘汰）
-    private let thumbnailCache = NSCache<NSNumber, NSImage>()
-
-    /// 本次运行是否已请求过权限（避免反复弹系统授权框）
-    private var hasRequested = false
-
     func hasPermission() -> Bool {
         CGPreflightScreenCaptureAccess()
-    }
-
-    /// 自动请求权限（仅触发一次系统弹窗）
-    func requestPermissionOnce() {
-        guard !hasRequested else { return }
-        hasRequested = true
-        CGRequestScreenCaptureAccess()
     }
 
     func requestPermission() {
@@ -38,17 +25,8 @@ final class ScreenCaptureManager {
         NSWorkspace.shared.open(url)
     }
 
-    /// 清空缩略图缓存（窗口内容变化后调用）
-    func invalidateThumbnailCache() {
-        thumbnailCache.removeAllObjects()
-    }
-
     /// 截取单个窗口并降采样（原图 2940×1688 会吃掉 19MB/张，必须缩小）
     func captureWindow(windowId: CGWindowID) -> NSImage? {
-        let key = NSNumber(value: windowId)
-        if let cached = thumbnailCache.object(forKey: key) {
-            return cached
-        }
         guard hasPermission() else { return nil }
 
         var cgImage: CGImage?
@@ -72,7 +50,6 @@ final class ScreenCaptureManager {
             cgImage = runtimeCGWindowListCreateImage(windowId: windowId)
         }
         guard let cgImage, let downscaled = downscale(cgImage, maxWidth: 288) else { return nil }
-        thumbnailCache.setObject(downscaled, forKey: key)
         return downscaled
     }
 
@@ -80,7 +57,7 @@ final class ScreenCaptureManager {
     private func downscale(_ image: CGImage, maxWidth: CGFloat) -> NSImage? {
         let w = CGFloat(image.width)
         let h = CGFloat(image.height)
-        let scale = min(1.0, maxWidth / max(w, 1))
+        let scale = min(1.0, maxWidth / max(w, h, 1))
         let nw = max(Int(w * scale), 1)
         let nh = max(Int(h * scale), 1)
         guard let ctx = CGContext(
@@ -105,6 +82,7 @@ final class ScreenCaptureManager {
     private func runtimeCGWindowListCreateImage(windowId: CGWindowID) -> CGImage? {
         guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
               let sym = dlsym(handle, "CGWindowListCreateImage") else { return nil }
+        defer { dlclose(handle) }
         let fn = unsafeBitCast(sym, to: CGWindowListCreateImageFn.self)
         return fn(.null, .optionIncludingWindow, windowId, [.boundsIgnoreFraming])?.takeRetainedValue()
     }

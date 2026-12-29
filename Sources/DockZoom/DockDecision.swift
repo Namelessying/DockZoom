@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import CoreGraphics
 
 struct DockWindowSnapshot: Equatable {
     var isActive: Bool
@@ -39,6 +40,24 @@ enum DockExecutionAction: Equatable {
 }
 
 enum DockDecision {
+    static func handlesClick(flags: CGEventFlags) -> Bool {
+        flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty
+    }
+
+    /// Live non-minimized entries supersede transition memory. A window absent
+    /// during the Dock animation can still be recovered by its last AX element.
+    static func restoreIDs(live: [(CGWindowID, Bool)], remembered: [CGWindowID]) -> [CGWindowID] {
+        var seen = Set<CGWindowID>()
+        var targets: [CGWindowID] = []
+        for (id, minimized) in live where seen.insert(id).inserted && minimized { targets.append(id) }
+        for id in remembered where seen.insert(id).inserted { targets.append(id) }
+        return targets
+    }
+
+    static func canHideAfterFailure(bundleID: String?, attempted: Int, succeeded: Int) -> Bool {
+        attempted > 0 && succeeded == 0 && bundleID != "com.apple.finder"
+    }
+
     static func quickAction(
         for snapshot: DockWindowSnapshot?,
         recentlyMinimized: Bool = false

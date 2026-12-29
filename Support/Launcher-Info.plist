@@ -9,11 +9,13 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.dockzoom.launcher</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>32</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.8</string>
+	<string>0.3.0</string>
 	<key>CFBundleExecutable</key>
 	<string>DockZoom 开关</string>
+	<key>CFBundleIconFile</key>
+	<string>DockZoomWindow</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>LSMinimumSystemVersion</key>

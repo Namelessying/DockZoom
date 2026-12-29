@@ -20,6 +20,16 @@ func keyWatchTapCallback(
     return Unmanaged.passUnretained(event)
 }
 
+/// 同一次按键会从 EventTap 和 Carbon 先后送达，顺序不固定。
+struct PauseKeyGate {
+    private var last: TimeInterval = -.infinity
+    mutating func accept(at now: TimeInterval) -> Bool {
+        guard now - last > 0.35 else { return false }
+        last = now
+        return true
+    }
+}
+
 final class HotkeyManager {
     static let shared = HotkeyManager()
 
@@ -31,19 +41,29 @@ final class HotkeyManager {
     // 暂停键备用通道：session 事件监听（不依赖 Carbon）
     private var keyTap: CFMachPort?
     private var keyTapSource: CFRunLoopSource?
-    private var lastPauseFire: TimeInterval = 0
+    private var pauseGate = PauseKeyGate()
+    private(set) var failedRegistrations = Set<String>()
+    private var pauseShortcut: KeyboardShortcut?
+    private var recording = false
 
     private static let signature: OSType = 0x444B_5A4D   // 'DKZM'
 
     func start() {
-        guard !started else { return }
-        started = true
-        installHandler()
-        reapply()
+        if !started {
+            started = true
+            installHandler()
+            reapply()
+        }
         startKeyWatcher()
     }
 
-    /// 按当前设置重新注册全部快捷键
+    func setRecording(_ active: Bool) {
+        guard recording != active else { return }
+        recording = active
+        reapply()
+    }
+
+    /// 录入时先释放全局绑定，让本地控件能收到已绑定的组合键。
     func reapply() {
         for ref in refs {
             UnregisterEventHotKey(ref)
@@ -51,8 +71,13 @@ final class HotkeyManager {
         refs.removeAll()
         idToBundle.removeAll()
 
+        failedRegistrations.removeAll()
+        pauseShortcut = nil
+        guard !recording, started else { return }
+        let bindings = SettingsManager.shared.hotkeyBindings
+        pauseShortcut = bindings[SettingsManager.pauseBundleID]
         var index: UInt32 = 1
-        for (bundleID, shortcut) in SettingsManager.shared.hotkeyBindings {
+        for (bundleID, shortcut) in bindings.sorted(by: { $0.key < $1.key }) {
             let hotKeyID = EventHotKeyID(signature: Self.signature, id: index)
             var hotKeyRef: EventHotKeyRef?
             // ⚠️ CGEventFlags 与 Carbon 修饰键掩码是两套位值，必须转换
@@ -69,6 +94,7 @@ final class HotkeyManager {
                 refs.append(ref)
                 idToBundle[index] = bundleID
             } else {
+                failedRegistrations.insert(bundleID)
                 DebugLogger.shared.log("快捷键注册失败: \(bundleID) (\(status))")
             }
             index += 1
@@ -76,15 +102,14 @@ final class HotkeyManager {
         DebugLogger.shared.log("快捷键已重注册：\(idToBundle.count) 个")
     }
 
-    /// CGEventFlags → Carbon 修饰键掩码（兼容新旧位值，不同 SDK 位值不同）
+    /// 只使用与键盘左右侧无关的系统修饰键位。低位含设备信息，不能混作 Carbon 掩码。
     static func carbonModifiers(from cg: UInt32) -> UInt32 {
         let flags = CGEventFlags(rawValue: UInt64(cg))
-        let raw = UInt64(cg)
         var m: UInt32 = 0
         if flags.contains(.maskCommand) { m |= UInt32(cmdKey) }
         if flags.contains(.maskAlternate) { m |= UInt32(optionKey) }
-        if flags.contains(.maskControl) || raw & (0x1000 | 0x04 | 0x20) != 0 { m |= UInt32(controlKey) }
-        if flags.contains(.maskShift) || raw & (0x200 | 0x02) != 0 { m |= UInt32(shiftKey) }
+        if flags.contains(.maskControl) { m |= UInt32(controlKey) }
+        if flags.contains(.maskShift) { m |= UInt32(shiftKey) }
         return m
     }
 
@@ -114,10 +139,13 @@ final class HotkeyManager {
 
     /// 事件监听路径：匹配用户设置的暂停键（默认 ⌃⌥⇧⌘F13）
     func handleKeyWatch(type: CGEventType, event: CGEvent) -> Bool {
-        guard type == .keyDown else { return false }
-        guard let shortcut = SettingsManager.shared.hotkey(for: SettingsManager.pauseBundleID) else {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = keyTap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         }
+        guard type == .keyDown, !recording,
+              event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+              let shortcut = pauseShortcut else { return false }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let normGot = Self.normalizedMods(event.flags)
         let normWant = Self.normalizedMods(CGEventFlags(rawValue: UInt64(shortcut.modifiers)))
@@ -125,25 +153,19 @@ final class HotkeyManager {
         guard normGot == normWant else {
             return false
         }
-        // 与 Carbon 通道去重
-        let now = Date().timeIntervalSince1970
-        guard now - lastPauseFire > 0.5 else { return false }
-        lastPauseFire = now
-        DebugLogger.shared.log("暂停键触发（事件监听路径）")
+        return firePause()
+    }
+
+    @discardableResult
+    private func firePause() -> Bool {
+        guard !recording, pauseGate.accept(at: ProcessInfo.processInfo.systemUptime) else { return false }
         NotificationCenter.default.post(name: SettingsManager.togglePauseNotification, object: nil)
         return true
     }
 
-    /// 修饰键归一化：不同 SDK / WindowServer 重编码都会改变位值，
-    /// 把所有候选位（新值/旧值/兼容位）映射到 {0=cmd, 1=alt, 2=ctrl, 3=shift} 集合再比较
     static func normalizedMods(_ flags: CGEventFlags) -> Set<Int> {
-        var s = Set<Int>()
-        let raw = flags.rawValue
-        if flags.contains(.maskCommand) || raw & 0x10 != 0 { s.insert(0) }
-        if flags.contains(.maskAlternate) || raw & 0x08 != 0 { s.insert(1) }
-        if flags.contains(.maskControl) || raw & (0x04 | 0x20 | 0x1000) != 0 { s.insert(2) }
-        if flags.contains(.maskShift) || raw & (0x02 | 0x200) != 0 { s.insert(3) }
-        return s
+        let modifiers: [CGEventFlags] = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+        return Set(modifiers.indices.filter { flags.contains(modifiers[$0]) })
     }
 
     // MARK: - Carbon 热键
@@ -170,7 +192,8 @@ final class HotkeyManager {
                     nil,
                     &hotKeyID
                 )
-                guard err == noErr, let bundleID = manager.idToBundle[hotKeyID.id] else {
+                guard !manager.recording, err == noErr, hotKeyID.signature == HotkeyManager.signature,
+                      let bundleID = manager.idToBundle[hotKeyID.id] else {
                     DebugLogger.shared.log("热键触发但映射失败: id=\(hotKeyID.id) err=\(err)")
                     return noErr
                 }
@@ -178,8 +201,7 @@ final class HotkeyManager {
                 if bundleID == SettingsManager.bossKeyBundleID {
                     WindowManager.shared.minimizeAllWindows()
                 } else if bundleID == SettingsManager.pauseBundleID {
-                    manager.lastPauseFire = Date().timeIntervalSince1970
-                    NotificationCenter.default.post(name: SettingsManager.togglePauseNotification, object: nil)
+                    manager.firePause()
                 } else {
                     WindowManager.shared.toggleViaHotkey(bundleID: bundleID)
                 }
