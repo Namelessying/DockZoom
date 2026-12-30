@@ -9,7 +9,7 @@
 
 点一下前台应用的 Dock 图标，收起它的窗口。再点一次，窗口沿 macOS 原生动画回到原位。
 
-[下载最新正式版](https://github.com/Namelessying/DockZoom/releases/latest) · [安装与授权](#安装与授权) · [自动更新](#自动更新) · [构建与运行](#构建与运行)
+[下载最新正式版](https://github.com/Namelessying/DockZoom/releases/latest) · [安装与授权](#安装与授权) · [首次打开被拦截](#首次打开被拦截) · [自动更新](#自动更新) · [构建与运行](#构建与运行)
 
 ## v0.3.0 窗口总览和自动更新
 
@@ -39,11 +39,34 @@
 
 支持 macOS 13 及以上，安装包同时包含 Apple 芯片和 Intel 版本。
 
-1. 从 [GitHub Releases](https://github.com/Namelessying/DockZoom/releases/latest) 下载 DMG。打开镜像，将 **DockZoom.app** 拖到「应用程序」。**DockZoom 开关**和**卸载 DockZoom**按需安装。
-2. 打开「应用程序」里的 DockZoom，按提示授予**辅助功能**权限，以便识别 Dock 点击并操作窗口。
-3. 需要缩略图时再允许**屏幕录制**。首次恢复多个访达窗口时，系统可能另行询问是否允许控制访达。
+1. 从 [GitHub Releases](https://github.com/Namelessying/DockZoom/releases/latest) 下载以 `.dmg` 结尾的安装包。手动安装只需这一个文件，`.dmg.sig` 供自动更新时校验。
+2. 打开 DMG，将 **DockZoom.app** 拖到「应用程序」。**DockZoom 开关**和**卸载 DockZoom**可按需安装。
+3. 在「应用程序」中双击 **DockZoom**。如果 macOS 提示无法验证开发者，请先看[首次打开被拦截](#首次打开被拦截)。
+4. 打开后，按提示授予**辅助功能**权限，以便识别 Dock 点击并操作窗口。需要缩略图时再允许**屏幕录制**。首次恢复多个访达窗口时，系统可能另行询问是否允许控制访达。
 
 关闭总览后，DockZoom 仍在后台运行。登录自启和更新重启时默认不打开总览。要彻底退出，选择「关于 → 退出 DockZoom」。
+
+### 首次打开被拦截
+
+DockZoom v0.3.0 尚未经过 Apple 公证。首次打开时，macOS 可能提示「无法验证开发者」或「Apple 无法检查是否包含恶意软件」。只有在确认安装包来自[本项目的发布页](https://github.com/Namelessying/DockZoom/releases/latest)、文件未被改动且你信任该来源时，才按以下步骤操作。
+
+> **如果提示「已损坏」「将损坏你的电脑」或检测到恶意软件，请停止安装。** 不要按下面的步骤打开。请核对下载来源和文件完整性，必要时[反馈问题](https://github.com/Namelessying/DockZoom/issues)。
+
+1. 在「应用程序」中双击 **DockZoom**，看到上述提示后关闭弹窗。
+2. 从屏幕左上角的苹果菜单进入 **系统设置 → 隐私与安全性**（部分版本显示为「隐私与安全」）。
+3. 向下滚动到 **安全性**，找到 **DockZoom** 的拦截提示，点 **仍要打开**（部分版本先点「打开」）。
+4. 核对应用名称，按提示验证身份并确认打开。系统会记住这项例外，无需关闭全局安全保护。
+
+**找不到「仍要打开」？** 这个按钮只在尝试打开后的一小时内可用。请回到「应用程序」再次双击 DockZoom，然后重新查看「隐私与安全性」。如果 Mac 由学校或公司管理，请联系管理员。
+
+<details>
+<summary>如何核对下载的 DMG 是否完整？</summary>
+
+在「终端」中输入 `shasum -a 256`，再输入一个空格，把下载的 `.dmg` 文件拖进终端窗口，按回车。将输出开头的 64 个字符与[对应版本发布页](https://github.com/Namelessying/DockZoom/releases)中的 **DMG SHA-256** 逐一比对。如果不一致，请停止安装并重新下载。
+
+</details>
+
+参考 Apple 官方指南 [在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445) 和 [打开来自未知开发者的 Mac App](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
 
 ## 自动更新
 
