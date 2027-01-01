@@ -313,7 +313,7 @@ private struct AboutTab: View {
                     Button("退出 DockZoom") { NSApp.terminate(nil) }
                 }.buttonStyle(PanelButton())
                 Spacer()
-                Text("© 2026 DockZoom   ·   MITNC-1.0").font(PanelInk.mono)
+                Text("© 2026 DockZoom   ·   MITNC-1.1").font(PanelInk.mono)
                 Text("设计与功能参考   Token Monitor  ·  DockMinimize  ·  GetBackMyWindows  ·  DockMinimizer  ·  DockDoor  ·  alt-tab-macos")
                     .font(.caption).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity)

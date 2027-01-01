@@ -3,7 +3,7 @@
 [![版本](https://img.shields.io/github/v/release/Namelessying/DockZoom?label=版本)](https://github.com/Namelessying/DockZoom/releases/latest)
 [![CI](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml/badge.svg)](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-1575F9?logo=apple)](#构建与运行)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
 点一下前台应用的 Dock 图标，收起它的窗口。再点一次，窗口沿 macOS 原生动画回到原位。
 
@@ -269,7 +269,7 @@ DockZoom/
 
 ## 许可证
 
-DockZoom 的原创代码和文档采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。下列参考项目及第三方代码仍遵循各自的许可证。
+DockZoom 的原创代码和文档采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)。下列参考项目及第三方代码仍遵循各自的许可证。
 
 ## 参考项目与致谢
 
