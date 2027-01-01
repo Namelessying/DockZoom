@@ -3,6 +3,92 @@ import XCTest
 @testable import DockZoom
 
 final class ReleaseTests: XCTestCase {
+    func testOfflineAfterClockCorrectionStillWaitsAnHour() throws {
+        let suite = "DockZoomClockCorrection." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        var calls = 0
+        let fetch: UpdateChecker.Request = { _, _, reply in
+            calls += 1
+            if calls == 1 {
+                reply(.success(Data(#"{"tag_name":"v0.2.8","draft":false,"prerelease":false,"assets":[]}"#.utf8)))
+            } else {
+                reply(.failure(URLError(.notConnectedToInternet)))
+            }
+            return nil
+        }
+        let checker = UpdateChecker(defaults: defaults, now: { now }, request: fetch)
+        checker.setAutomatic(true)
+        now.addTimeInterval(-7200)
+        checker.check(manual: false)
+        XCTAssertEqual(calls, 2)
+        let reopened = UpdateChecker(defaults: defaults, now: { now }, request: fetch)
+        now.addTimeInterval(900)
+        reopened.check(manual: false)
+        XCTAssertEqual(calls, 2)
+        now.addTimeInterval(2700)
+        reopened.check(manual: false)
+        XCTAssertEqual(calls, 3)
+    }
+
+    func testRestartDoesNotForgetFailedCheckBackoff() throws {
+        let suite = "DockZoomRetry." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var requests = 0
+        let offline: UpdateChecker.Request = { _, _, reply in
+            requests += 1
+            reply(.failure(URLError(.notConnectedToInternet)))
+            return nil
+        }
+        let checker = UpdateChecker(defaults: defaults, request: offline)
+        checker.setAutomatic(true)
+        XCTAssertEqual(requests, 1)
+        XCTAssertFalse(checker.busy)
+        XCTAssertNil(checker.lastCheck)
+        let reopened = UpdateChecker(defaults: defaults, request: offline)
+        reopened.check(manual: false)
+        XCTAssertEqual(requests, 1, "A restart during backoff must not immediately repeat a failed check")
+        reopened.setAutomatic(false)
+        reopened.setAutomatic(true)
+        XCTAssertEqual(requests, 2, "Explicitly turning automatic updates back on should check now")
+    }
+
+    func testExpiredRetryOverridesDailyScheduleAndSuccessResumesDailyChecks() throws {
+        let suite = "DockZoomRetryClock." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        var calls = 0
+        var reply: ((Result<Data, Error>) -> Void)?
+        let fetch: UpdateChecker.Request = { _, _, completion in
+            calls += 1
+            reply = completion
+            return nil
+        }
+        let response = Data(#"{"tag_name":"v0.2.8","draft":false,"prerelease":false,"assets":[]}"#.utf8)
+        let checker = UpdateChecker(defaults: defaults, now: { now }, request: fetch)
+        checker.setAutomatic(true)
+        try XCTUnwrap(reply)(.success(response))
+        checker.check(manual: false, force: true)
+        try XCTUnwrap(reply)(.failure(URLError(.notConnectedToInternet)))
+        let restarted = UpdateChecker(defaults: defaults, now: { now }, request: fetch)
+        now.addTimeInterval(3599)
+        restarted.check(manual: false)
+        XCTAssertEqual(calls, 2)
+        now.addTimeInterval(1)
+        restarted.check(manual: false)
+        XCTAssertEqual(calls, 3)
+        try XCTUnwrap(reply)(.success(response))
+        now.addTimeInterval(3600)
+        restarted.check(manual: false)
+        XCTAssertEqual(calls, 3)
+        restarted.check(manual: true)
+        XCTAssertEqual(calls, 4)
+        restarted.setAutomatic(false)
+    }
+
     private func release(_ tag: String = "v0.3.0", prerelease: Bool = false, draft: Bool = false) -> DockRelease {
         let name = "DockZoom-0.3.0.dmg"
         let root = "https://github.com/Namelessying/DockZoom/releases/download/\(tag)/"
@@ -62,6 +148,25 @@ final class ReleaseTests: XCTestCase {
         XCTAssertFalse(ReleaseTransport.allowed(URL(string: "https://github.com:8043/asset")))
     }
 
+    func testGitHubRefusalIsNotReportedAsUserCancellation() throws {
+        let completed = expectation(description: "Rejected response")
+        let transport = ReleaseTransport(limit: 1024) { result in
+            switch result {
+            case .success: XCTFail("A rate limit page is not a release")
+            case .failure(let error): XCTAssertTrue(error.localizedDescription.contains("429"), "\(error)")
+            }
+            completed.fulfill()
+        }
+        let url = DockRelease.latestURL
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: url)
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: nil))
+        transport.urlSession(session, dataTask: task, didReceive: response) { XCTAssertEqual($0, .cancel) }
+        task.cancel()
+        transport.urlSession(session, task: task, didCompleteWithError: URLError(.cancelled))
+        wait(for: [completed], timeout: 3)
+    }
+
     func testAtomicSwapAndRollbackAfterOneComponentFails() throws {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -98,11 +203,11 @@ final class ReleaseTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         var requests: [URL] = []
         var replies: [(Result<Data, Error>) -> Void] = []
-        let checker = UpdateChecker(defaults: defaults) { url, _, reply in
+        let checker = UpdateChecker(defaults: defaults, request: { url, _, reply in
             requests.append(url)
             replies.append(reply)
             return nil
-        }
+        })
         let response = Data(#"{"tag_name":"v0.2.8","draft":false,"prerelease":false,"assets":[]}"#.utf8)
         XCTAssertFalse(checker.automatic)
         checker.check(manual: false)
@@ -123,10 +228,10 @@ final class ReleaseTests: XCTestCase {
         completed(.success(response))
         XCTAssertNotNil(checker.lastCheck)
         XCTAssertFalse(checker.busy)
-        let reopened = UpdateChecker(defaults: defaults) { _, _, _ in
+        let reopened = UpdateChecker(defaults: defaults, request: { _, _, _ in
             XCTFail("Restarting too soon should not fetch the same release again")
             return nil
-        }
+        })
         XCTAssertTrue(reopened.automatic)
         XCTAssertEqual(reopened.lastCheck, checker.lastCheck)
         reopened.check(manual: false)

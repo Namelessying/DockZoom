@@ -69,9 +69,18 @@ struct ReleasePackage {
 /// Limit responses even when the remote host omits Content-Length. Only the
 /// release API, GitHub and its official asset service are allowed on redirects.
 final class ReleaseTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct RejectedResponse: LocalizedError {
+        let status: Int
+        var errorDescription: String? {
+            if status == 429 { return "GitHub 请求过于频繁（HTTP 429），请稍后再试。" }
+            return "GitHub 暂时无法提供更新（HTTP \(status)）。"
+        }
+    }
+
     private let limit: Int
     private let completion: (Result<Data, Error>) -> Void
     private var bytes = Data()
+    private var rejection: Error?
 
     init(limit: Int, completion: @escaping (Result<Data, Error>) -> Void) {
         self.limit = limit
@@ -105,13 +114,23 @@ final class ReleaseTransport: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let valid = Self.allowed(response.url) && (response as? HTTPURLResponse)?.statusCode == 200 &&
-            response.expectedContentLength <= Int64(limit)
-        completionHandler(valid ? .allow : .cancel)
+        if !Self.allowed(response.url) {
+            rejection = URLError(.badURL)
+        } else if let http = response as? HTTPURLResponse {
+            if http.statusCode != 200 {
+                rejection = RejectedResponse(status: http.statusCode)
+            } else if response.expectedContentLength > Int64(limit) {
+                rejection = URLError(.dataLengthExceedsMaximum)
+            }
+        } else {
+            rejection = URLError(.badServerResponse)
+        }
+        completionHandler(rejection == nil ? .allow : .cancel)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard data.count <= limit - bytes.count else {
+            rejection = URLError(.dataLengthExceedsMaximum)
             dataTask.cancel()
             return
         }
@@ -120,7 +139,7 @@ final class ReleaseTransport: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         session.finishTasksAndInvalidate()
-        let result = error.map { Result<Data, Error>.failure($0) } ?? .success(bytes)
+        let result = (rejection ?? error).map { Result<Data, Error>.failure($0) } ?? .success(bytes)
         DispatchQueue.main.async { self.completion(result) }
     }
 }

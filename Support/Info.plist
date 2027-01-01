@@ -9,9 +9,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.dockzoom.app</string>
 	<key>CFBundleVersion</key>
-	<string>32</string>
+	<string>33</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.0</string>
+	<string>0.3.1</string>
 	<key>CFBundleExecutable</key>
 	<string>DockZoom</string>
 	<key>CFBundleIconFile</key>

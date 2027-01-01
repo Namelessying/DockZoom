@@ -3,12 +3,48 @@
 //  DockZoom
 //
 //  窗口枚举与过滤：AX 窗口 + CGWindowList 双通道合并，
-//  过滤僵尸窗口（kCGWindowSharingState == 0，微信/WPS/QQ音乐更新提示的鬼影窗口）、
-//  浮窗（kAXFloatingWindowSubrole）与微信搜索浮窗（小尺寸）。
+//  过滤无标题的微小窗口，普通窗口操作排除 AX 浮动面板。
 //
 
 import Cocoa
 import ApplicationServices
+
+/// Both the preview and the action queue may sample while CG is still busy.
+final class WindowListCache {
+    typealias List = [[String: Any]]
+    private let lock = NSLock()
+    private var cached: (list: List, time: TimeInterval)?
+    private var generation: UInt = 0
+
+    func invalidate() {
+        lock.lock()
+        generation &+= 1
+        cached = nil
+        lock.unlock()
+    }
+
+    func value(load: () -> List) -> List {
+        lock.lock()
+        let start = ProcessInfo.processInfo.systemUptime
+        if let cached, start - cached.time < 0.4 {
+            lock.unlock()
+            return cached.list
+        }
+        generation &+= 1
+        let request = generation
+        lock.unlock()
+        let fresh = load()
+        lock.lock()
+        defer { lock.unlock() }
+        // Never publish an in-flight sample after a click or a newer load.
+        if request != generation {
+            if let cached, cached.time >= start { return cached.list }
+            return fresh
+        }
+        cached = (fresh, start)
+        return fresh
+    }
+}
 
 final class WindowThumbnailService {
     static let shared = WindowThumbnailService()
@@ -52,52 +88,25 @@ final class WindowThumbnailService {
 
     // MARK: - 窗口列表缓存（短 TTL，避免每次点击/悬停全量拉取 CGWindowList）
 
-    private let listLock = NSLock()
-    private var cachedAllList: [[String: Any]]?
-    private var cachedAllAt: TimeInterval = 0
-    private var cachedOnScreenList: [[String: Any]]?
-    private var cachedOnScreenAt: TimeInterval = 0
-    private let listTTL: TimeInterval = 0.4
+    private let allWindows = WindowListCache()
+    private let onScreenWindows = WindowListCache()
 
-    /// 窗口动作完成后调用：让下一次枚举拿到最新状态
     func invalidateWindowCache() {
-        listLock.lock()
-        cachedAllList = nil
-        cachedOnScreenList = nil
-        listLock.unlock()
+        allWindows.invalidate()
+        onScreenWindows.invalidate()
     }
 
     private func allWindowList() -> [[String: Any]] {
-        listLock.lock()
-        let now = Date().timeIntervalSince1970
-        if let cached = cachedAllList, now - cachedAllAt < listTTL {
-            listLock.unlock()
-            return cached
+        allWindows.value {
+            CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
         }
-        listLock.unlock()
-        let fresh = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
-        listLock.lock()
-        cachedAllList = fresh
-        cachedAllAt = Date().timeIntervalSince1970
-        listLock.unlock()
-        return fresh
     }
 
     private func onScreenWindowList() -> [[String: Any]] {
-        listLock.lock()
-        let now = Date().timeIntervalSince1970
-        if let cached = cachedOnScreenList, now - cachedOnScreenAt < listTTL {
-            listLock.unlock()
-            return cached
+        onScreenWindows.value {
+            let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+            return CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
         }
-        listLock.unlock()
-        let options = CGWindowListOption(arrayLiteral: .optionOnScreenOnly, .excludeDesktopElements)
-        let fresh = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-        listLock.lock()
-        cachedOnScreenList = fresh
-        cachedOnScreenAt = Date().timeIntervalSince1970
-        listLock.unlock()
-        return fresh
     }
 
     /// A small, read-only sample for the overview. No title, bounds or screenshot requests.
@@ -167,9 +176,9 @@ final class WindowThumbnailService {
         windows.filter { $0.isOnScreen && !$0.isMinimized && !$0.isFloating }
     }
 
-    /// 已最小化到 Dock 的窗口
+    /// 已最小化到 Dock 的普通窗口。与点击快照、预览和可见窗口使用同一浮窗规则。
     func minimizedWindows(_ windows: [WindowInfo]) -> [WindowInfo] {
-        windows.filter { $0.isMinimized }
+        windows.filter { $0.isMinimized && !$0.isFloating }
     }
 
     // MARK: - 私有
@@ -243,7 +252,7 @@ final class RunningAppsCache {
     func apps() -> [NSRunningApplication] {
         lock.lock()
         defer { lock.unlock() }
-        let now = Date().timeIntervalSince1970
+        let now = ProcessInfo.processInfo.systemUptime
         if cached.isEmpty || now - cachedAt > ttl {
             // ⚠️ 过滤僵尸条目：runningApplications 可能包含同 bundleID 的
             // 已终止对象（processIdentifier == -1），first(where:) 命中它会导致

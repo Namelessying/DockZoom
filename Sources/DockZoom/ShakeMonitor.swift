@@ -10,27 +10,39 @@ import Cocoa
 
 struct WindowShake {
     private var anchor: CGRect?
-    private var changes = 0
+    private var peakTime: TimeInterval = 0
+    private var reversals: [TimeInterval] = []
     private var direction = 0
-    private var started: TimeInterval = 0
     private var triggered = false
 
     mutating func moved(_ frame: CGRect, at now: TimeInterval) -> Bool {
         guard !triggered else { return false }
-        guard let previous = anchor, previous.size == frame.size, now - started <= 1.05 else {
-            started = now
+        guard let previous = anchor, previous.size == frame.size else {
             anchor = frame
-            changes = 0
+            reversals.removeAll(keepingCapacity: true)
             direction = 0
             return false
         }
         let dx = frame.minX - previous.minX
+        // Follow the extreme point of a stroke, including the last few pixels
+        // before the user reverses. Ignore small jitters on the way back.
+        if (direction > 0 && dx > 0) || (direction < 0 && dx < 0) {
+            anchor = frame
+            peakTime = now
+            return false
+        }
         guard abs(dx) >= 34 else { return false }
         let next = dx > 0 ? 1 : -1
-        if direction != 0 && direction != next { changes += 1 }
+        if direction != 0 && direction != next {
+            // Count all three return strokes, including the duration of the
+            // first one. A slow, deliberate drag must not focus the desktop.
+            reversals.append(peakTime)
+            reversals.removeAll { now - $0 > 1.05 }
+        }
         direction = next
         anchor = frame
-        triggered = changes >= 3
+        peakTime = now
+        triggered = reversals.count >= 3
         return triggered
     }
 }

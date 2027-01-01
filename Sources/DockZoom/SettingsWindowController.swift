@@ -60,8 +60,6 @@ struct SettingsRootView: View {
                 DockZoomBadge(size: 28)
                 Text("DockZoom").font(.system(size: 14, weight: .semibold))
                 Spacer()
-                PanelSegments(selection: $model.tab)
-                Spacer()
                 PanelIconButton("arrow.clockwise", "刷新窗口和权限") { model.refresh() }
                     .disabled(model.refreshing || (model.tab != .overview && model.tab != .general))
                 PanelIconButton("gearshape", "通用设置") { model.tab = .general }
@@ -69,6 +67,7 @@ struct SettingsRootView: View {
             }
             .padding(.leading, 72)
             .frame(height: 33)
+            .overlay { PanelSegments(selection: $model.tab) }
             Group {
                 switch model.tab {
                 case .overview: OverviewTab(model: model)
@@ -98,10 +97,10 @@ private struct GeneralTab: View {
     }
 
     private var options: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(spacing: 12) {
-                PanelCard {
-                    VStack(alignment: .leading, spacing: 9) {
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                PanelCard(fillHeight: true) {
+                    VStack(alignment: .leading, spacing: 14) {
                         PanelHeading(title: "启动与外观")
                         PanelSwitch(icon: "power", title: "登录时启动", isOn: model.loginBinding)
                         if let error = model.loginError {
@@ -111,35 +110,17 @@ private struct GeneralTab: View {
                         PanelSwitch(icon: "menubar.rectangle", title: "显示菜单栏图标",
                                     hint: "隐藏后，双击 DockZoom 仍可打开总览。", isOn: model.binding(\.menuBarIconVisible))
                         Divider()
-                        HStack {
-                            Label("外观", systemImage: "circle.lefthalf.filled")
+                        HStack(spacing: 9) {
+                            Image(systemName: "circle.lefthalf.filled")
+                                .foregroundStyle(.secondary).frame(width: 18)
+                            Text("外观").font(.system(size: 13, weight: .medium))
                             Spacer()
                             PanelSegments(selection: $model.appearance)
                         }
                     }
                 }
-                PanelCard {
-                    VStack(alignment: .leading, spacing: 9) {
-                        PanelHeading(title: "窗口操作")
-                        PanelSwitch(icon: "waveform.path", title: "摇窗聚焦",
-                                    hint: "拖动窗口左右摇晃，收起其他窗口。再摇一次恢复。",
-                                    isOn: model.binding(\.shakeToFocusEnabled))
-                        Divider()
-                        PanelSwitch(icon: "rectangle.stack", title: "悬停预览",
-                                    hint: "在 Dock 图标上停留半秒后显示窗口。", isOn: model.binding(\.hoverPreviewEnabled))
-                        Divider()
-                        Group {
-                            PanelSwitch(icon: "timer", title: "延长预览停留时间", isOn: model.binding(\.previewStaysVisible))
-                            PanelSwitch(icon: "macwindow", title: "单独控制窗口",
-                                        hint: "开启后，点击预览可收起或恢复单个窗口。",
-                                        isOn: model.binding(\.enableIndependentWindowControl))
-                        }.disabled(!model.settings.hoverPreviewEnabled)
-                    }
-                }
-            }
-            VStack(spacing: 12) {
-                PanelCard {
-                    VStack(alignment: .leading, spacing: 14) {
+                PanelCard(fillHeight: true) {
+                    VStack(alignment: .leading, spacing: 10) {
                         PanelHeading(title: "系统权限")
                         access("辅助功能", detail: model.snapshot.trusted && !model.snapshot.working
                                ? "系统已授权，但暂时无法读取 Dock。请检查授权或重新勾选。"
@@ -152,9 +133,31 @@ private struct GeneralTab: View {
                                request: { ScreenCaptureManager.shared.requestPermission() },
                                open: { ScreenCaptureManager.shared.openPermissionSettings() })
                     }
-                }
-                PanelCard {
+                }.frame(width: 336)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                PanelCard(fillHeight: true) {
                     VStack(alignment: .leading, spacing: 9) {
+                        PanelHeading(title: "窗口操作")
+                        PanelSwitch(icon: "waveform.path", title: "摇窗聚焦",
+                                    hint: "拖动窗口左右摇晃，收起其他窗口。再摇一次恢复。",
+                                    isOn: model.binding(\.shakeToFocusEnabled))
+                        Divider()
+                        PanelSwitch(icon: "rectangle.stack", title: "悬停预览",
+                                    hint: "在 Dock 图标上停留半秒后显示窗口。", isOn: model.binding(\.hoverPreviewEnabled))
+                        Divider()
+                        Group {
+                            PanelSwitch(icon: "timer", title: "延长预览停留时间", isOn: model.binding(\.previewStaysVisible))
+                            Divider()
+                            PanelSwitch(icon: "macwindow", title: "单独控制窗口",
+                                        hint: "开启后，点击预览可收起或恢复单个窗口。",
+                                        isOn: model.binding(\.enableIndependentWindowControl))
+                        }.disabled(!model.settings.hoverPreviewEnabled)
+                    }
+                }
+                PanelCard(fillHeight: true) {
+                    VStack(alignment: .leading, spacing: 16) {
                         UpdateControls()
                         Divider()
                         PanelSwitch(icon: "doc.text", title: "写入本地日志",
@@ -163,8 +166,9 @@ private struct GeneralTab: View {
                         Button("打开日志文件夹") { DebugLogger.shared.openLogDirectory() }
                             .buttonStyle(PanelButton())
                     }
-                }
-            }.frame(width: 336)
+                }.frame(width: 336)
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 

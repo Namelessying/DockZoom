@@ -229,7 +229,7 @@ final class WindowManager {
     // MARK: - 最小化 / 恢复
 
     /// 最小化（AX → 系统播放 genie/scale；全屏窗口先退全屏）
-    func minimize(windows: [WindowThumbnailService.WindowInfo], app: NSRunningApplication) {
+    func minimize(windows: [WindowThumbnailService.WindowInfo], app: NSRunningApplication, allowHideFallback: Bool = true) {
         // 全屏窗口：先退全屏，等动画结束后再最小化（否则请求被静默忽略）
         var hasFullscreen = false
         for w in windows {
@@ -257,7 +257,7 @@ final class WindowManager {
         }
         // Hiding an entire app after partial success strands the windows that
         // already minimized. Preserve them for the next click and leave failures visible.
-        if DockDecision.canHideAfterFailure(bundleID: app.bundleIdentifier,
+        if allowHideFallback && DockDecision.canHideAfterFailure(bundleID: app.bundleIdentifier,
                                            attempted: windows.count, succeeded: succeeded.count) {
             fallbackMinimize(app: app)
         } else if !succeeded.isEmpty {
@@ -301,7 +301,7 @@ final class WindowManager {
         app.activate()
 
         let remembered = rememberedMinimizedWindows(for: app)
-        let ids = DockDecision.restoreIDs(live: windows.map { ($0.windowId, $0.isMinimized) },
+        let ids = DockDecision.restoreIDs(live: windows.map { ($0.windowId, $0.isMinimized && !$0.isFloating) },
                                          remembered: remembered.map(\.windowId))
         var candidates: [CGWindowID: WindowThumbnailService.WindowInfo] = [:]
         for w in remembered + windows { candidates[w.windowId] = w }
@@ -327,6 +327,7 @@ final class WindowManager {
             let current = service.windows(for: app)
             failures = failures.filter { failed in
                 guard let live = current.first(where: { $0.windowId == failed.windowId }) else { return true }
+                if live.isFloating { return false }
                 if live.isMinimized {
                     guard AXUIElementSetAttributeValue(live.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else { return true }
                     _ = AXUIElementPerformAction(live.axElement, kAXRaiseAction as CFString)
@@ -350,7 +351,7 @@ final class WindowManager {
         transitionLock.lock()
         defer { transitionLock.unlock() }
         guard let transition = recentMinimizations[pid] else { return false }
-        return Date().timeIntervalSince1970 - transition.at <= recentClickInterval
+        return ProcessInfo.processInfo.systemUptime - transition.at <= recentClickInterval
     }
 
     private func rememberMinimized(
@@ -365,20 +366,20 @@ final class WindowManager {
             return copy
         }
         transitionLock.lock()
-        let oldestUseful = Date().timeIntervalSince1970 - rememberedWindowInterval
+        let oldestUseful = ProcessInfo.processInfo.systemUptime - rememberedWindowInterval
         recentMinimizations = recentMinimizations.filter { $0.value.at >= oldestUseful }
         recentMinimizations[app.processIdentifier] = (
-            at: Date().timeIntervalSince1970,
+            at: ProcessInfo.processInfo.systemUptime,
             windows: remembered
         )
         transitionLock.unlock()
     }
 
-    private func rememberedMinimizedWindows(for app: NSRunningApplication) -> [WindowThumbnailService.WindowInfo] {
+    fileprivate func rememberedMinimizedWindows(for app: NSRunningApplication) -> [WindowThumbnailService.WindowInfo] {
         transitionLock.lock()
         defer { transitionLock.unlock() }
         guard let transition = recentMinimizations[app.processIdentifier],
-              Date().timeIntervalSince1970 - transition.at <= rememberedWindowInterval else {
+              ProcessInfo.processInfo.systemUptime - transition.at <= rememberedWindowInterval else {
             return []
         }
         return transition.windows
@@ -524,9 +525,9 @@ enum FinderHandler {
 //
 // 经验（GetBackMyWindows + DockMinimize）：
 //  W1. 微信有独立辅助进程 WeChatAppEx.app（文章/小程序窗口）
-//  W2. 主聊天窗口标题为「微信/WeChat」，文章/小程序窗口标题不同
+//  W2. 主聊天窗口标题为「微信/WeChat/Weixin」，文章/小程序窗口标题不同
 //  W3. 手动 AX 恢复比 app.activate 更稳定（企业微信同理）
-//  W4. 过滤 280×380 搜索浮窗与 kCGWindowSharingState==0 僵尸窗口（已由 WindowThumbnailService 处理）
+//  W4. 主窗口处于最小化动画时，保留最近一次成功操作的窗口，避免误收文章。
 
 enum WeChatHandler {
     static let mainBundleID = "com.tencent.xinWeChat"
@@ -536,123 +537,112 @@ enum WeChatHandler {
     }
 
     static func isHelperURL(_ url: URL?) -> Bool {
-        guard let url else { return false }
-        return url.absoluteString.contains("WeChatAppEx.app")
+        guard let url, url.isFileURL else { return false }
+        return url.lastPathComponent == "WeChatAppEx.app"
     }
 
     static func isMainChatTitle(_ title: String) -> Bool {
         title == "微信" || title == "WeChat" || title == "Weixin"
     }
 
+    static func chatAction(active: Bool, visible: Bool, minimized: Bool, focused: Bool?,
+                           recentlyMinimized: Bool) -> DockQuickAction {
+        if minimized || recentlyMinimized { return .restore }
+        if active && visible && focused != false { return .minimize }
+        return .activate
+    }
+
+    private static func focusedWindowID(_ app: NSRunningApplication) -> CGWindowID? {
+        let ref = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ref, 0.15)
+        guard let element = WindowThumbnailService.shared.axGet(ref, kAXFocusedWindowAttribute).1,
+              CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
+        var id: CGWindowID = 0
+        return _AXUIElementGetWindow(element as! AXUIElement, &id) == .success && id > 0 ? id : nil
+    }
+
+    // handleDockClick already serializes the full action. Re-enqueuing AX writes
+    // would allow a second click to see the windows before the first write.
     @discardableResult
     static func decide(app: NSRunningApplication) -> Bool {
-        // hide 兜底后的下一次点击必须显式解隐；仅 activate/raise 对隐藏应用不可靠。
+        let manager = WindowManager.shared
+        let service = WindowThumbnailService.shared
         if app.isHidden {
-            WindowManager.shared.async {
-                app.unhide()
-                app.activate()
-                WindowStateTracker.shared.refreshNow(for: app)
-            }
+            app.unhide()
+            app.activate()
+            WindowStateTracker.shared.refreshNow(for: app)
             return true
         }
-
-        let service = WindowThumbnailService.shared
         let windows = service.windows(for: app)
         let visible = service.visibleStandardWindows(windows)
-        let minimized = service.minimizedWindows(windows)
-
-        // 前台 + 可见 → 最小化（优先主聊天窗口；否则最小化焦点窗口；兜底全部）
+        let recent = manager.wasRecentlyMinimized(app)
+        let lastChat = recent ? manager.rememberedMinimizedWindows(for: app).first { isMainChatTitle($0.title) } : nil
+        let chat = windows.first { !$0.isFloating && isMainChatTitle($0.title) } ?? lastChat
+        if let chat {
+            let active = app.isActive
+            let focused = active && chat.isOnScreen ? focusedWindowID(app).map { $0 == chat.windowId } : nil
+            let action = chatAction(active: active, visible: chat.isOnScreen, minimized: chat.isMinimized,
+                                    focused: focused, recentlyMinimized: chat.windowId == lastChat?.windowId)
+            if action == .minimize {
+                manager.minimize(windows: [chat], app: app, allowHideFallback: false)
+            } else {
+                show(chat, in: app, restore: action == .restore)
+            }
+            return true
+        }
+        if recent || (visible.isEmpty && !service.minimizedWindows(windows).isEmpty) {
+            manager.restoreAll(windows: windows, app: app)
+            return true
+        }
         if app.isActive && !visible.isEmpty {
-            let mainChat = visible.first(where: { isMainChatTitle($0.title) })
-            WindowManager.shared.async {
-                if let mainChat {
-                    _ = AXUIElementSetAttributeValue(mainChat.axElement, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-                } else {
-                    WindowManager.shared.minimize(windows: visible, app: app)
-                }
-            }
+            manager.minimize(windows: visible, app: app)
             return true
         }
-
-        // 无可见窗口但有最小化窗口 → 恢复（主聊天窗口优先）
-        if visible.isEmpty && !minimized.isEmpty {
-            WindowManager.shared.async {
-                restoreWeChat(minimized: minimized, app: app)
-            }
-            return true
-        }
-
-        // 后台 → 找回主聊天窗口并激活
-        if !app.isActive {
-            WindowManager.shared.async {
-                activateMainChat(windows: windows, app: app)
-            }
-            return true
-        }
-
-        // AX 无窗口但 CG 有可见窗口 → hide 兜底切换（同通用路径）
-        if windows.isEmpty && WindowStateTracker.shared.cgVisibleCount(for: app.processIdentifier) > 0 {
-            WindowManager.shared.async {
-                app.hide()
-                WindowStateTracker.shared.refreshNow(for: app)
-            }
+        if app.isActive && windows.isEmpty && WindowStateTracker.shared.cgVisibleCount(for: app.processIdentifier) > 0 {
+            app.hide()
+            WindowStateTracker.shared.refreshNow(for: app)
             return true
         }
         return false
     }
 
-    /// 微信辅助进程（文章/小程序窗口）点击
     static func decideHelper(app: NSRunningApplication) {
         let service = WindowThumbnailService.shared
-        let windows = service.windows(for: app)
-        // 找「绿色窗口」：标题不是微信/WeChat（文章/小程序）
-        let target = windows.first(where: { !$0.title.isEmpty && !isMainChatTitle($0.title) })
-        WindowManager.shared.async {
-            guard let target else {
-                app.activate()
-                return
-            }
-            let isMinimized = service.axGet(target.axElement, kAXMinimizedAttribute).1 as? Bool ?? false
-            if isMinimized {
-                _ = AXUIElementSetAttributeValue(target.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                _ = AXUIElementPerformAction(target.axElement, kAXRaiseAction as CFString)
-                app.activate()
-            } else if app.isActive {
-                _ = AXUIElementSetAttributeValue(target.axElement, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-            } else {
-                _ = AXUIElementPerformAction(target.axElement, kAXRaiseAction as CFString)
-                app.activate()
-            }
+        let articles = service.windows(for: app).filter {
+            !$0.isFloating && !$0.title.isEmpty && !isMainChatTitle($0.title)
+        }
+        let focused = app.isActive ? focusedWindowID(app) : nil
+        let visible = service.visibleStandardWindows(articles)
+        guard let target = visible.first(where: { $0.windowId == focused }) ?? visible.first
+                ?? articles.first(where: { $0.isMinimized }) else {
+            if app.isHidden { app.unhide() }
+            app.activate()
+            return
+        }
+        if app.isActive && !app.isHidden && !target.isMinimized && (focused == nil || focused == target.windowId) {
+            minimizeArticle(target, in: app)
+        } else {
+            show(target, in: app, restore: target.isMinimized)
         }
     }
 
-    private static func restoreWeChat(
-        minimized: [WindowThumbnailService.WindowInfo],
-        app: NSRunningApplication
-    ) {
+    private static func minimizeArticle(_ window: WindowThumbnailService.WindowInfo, in app: NSRunningApplication) {
+        _ = AXUIElementSetAttributeValue(window.axElement, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+        WindowThumbnailService.shared.invalidateWindowCache()
+        WindowStateTracker.shared.refreshAfterWindowTransition(for: app)
+    }
+
+    private static func show(_ window: WindowThumbnailService.WindowInfo, in app: NSRunningApplication, restore: Bool) {
         if app.isHidden { app.unhide() }
-        // 主聊天窗口优先恢复
-        let ordered = minimized.sorted { a, b in
-            isMainChatTitle(a.title) && !isMainChatTitle(b.title)
-        }
-        for w in ordered {
-            _ = AXUIElementSetAttributeValue(w.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            _ = AXUIElementPerformAction(w.axElement, kAXRaiseAction as CFString)
-        }
-        app.activate()
-    }
-
-    private static func activateMainChat(
-        windows: [WindowThumbnailService.WindowInfo],
-        app: NSRunningApplication
-    ) {
-        if let mainChat = windows.first(where: { isMainChatTitle($0.title) }) {
-            let isMinimized = WindowThumbnailService.shared.axGet(mainChat.axElement, kAXMinimizedAttribute).1 as? Bool ?? false
-            if isMinimized {
-                _ = AXUIElementSetAttributeValue(mainChat.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        if restore {
+            let result = AXUIElementSetAttributeValue(window.axElement, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            if isMainChatTitle(window.title) && (result == .success || result == .invalidUIElement) {
+                WindowManager.shared.retainRememberedMinimizations([], for: app)
             }
-            _ = AXUIElementPerformAction(mainChat.axElement, kAXRaiseAction as CFString)
         }
         app.activate()
+        _ = AXUIElementPerformAction(window.axElement, kAXRaiseAction as CFString)
+        WindowThumbnailService.shared.invalidateWindowCache()
+        WindowStateTracker.shared.refreshAfterWindowTransition(for: app)
     }
 }

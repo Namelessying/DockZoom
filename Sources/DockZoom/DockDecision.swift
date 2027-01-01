@@ -47,9 +47,9 @@ enum DockDecision {
     /// Live non-minimized entries supersede transition memory. A window absent
     /// during the Dock animation can still be recovered by its last AX element.
     static func restoreIDs(live: [(CGWindowID, Bool)], remembered: [CGWindowID]) -> [CGWindowID] {
-        var seen = Set<CGWindowID>()
+        var seen = Set(live.compactMap { id, minimized in minimized ? nil : id })
         var targets: [CGWindowID] = []
-        for (id, minimized) in live where seen.insert(id).inserted && minimized { targets.append(id) }
+        for (id, minimized) in live where minimized && seen.insert(id).inserted { targets.append(id) }
         for id in remembered where seen.insert(id).inserted { targets.append(id) }
         return targets
     }

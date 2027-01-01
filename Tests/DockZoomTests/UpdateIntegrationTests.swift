@@ -35,7 +35,7 @@ final class UpdateIntegrationTests: XCTestCase {
             // A local fixture mimics the previous release with the same pinned public key.
             let info = url.appendingPathComponent("Contents/Info.plist")
             let dict = try XCTUnwrap(NSMutableDictionary(contentsOf: info))
-            dict["CFBundleShortVersionString"] = "0.2.8"
+            dict["CFBundleShortVersionString"] = "0.3.0"
             XCTAssertTrue(dict.write(to: info, atomically: true))
         }
         var damaged = data
@@ -70,7 +70,7 @@ final class UpdateIntegrationTests: XCTestCase {
             for directory in [destination, unzipped] {
                 let url = directory.appendingPathComponent(item.file).appendingPathComponent("Contents/Info.plist")
                 let old = try XCTUnwrap(NSDictionary(contentsOf: url))
-                XCTAssertEqual(old["CFBundleShortVersionString"] as? String, "0.2.8")
+                XCTAssertEqual(old["CFBundleShortVersionString"] as? String, "0.3.0")
             }
         }
         // A user may have installed only the main app. Updating must not add the optional utilities.

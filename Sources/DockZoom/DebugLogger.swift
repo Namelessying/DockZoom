@@ -5,6 +5,7 @@
 
 import Foundation
 import AppKit
+import Darwin
 
 final class DebugLogger {
     static let shared = DebugLogger()
@@ -30,8 +31,8 @@ final class DebugLogger {
         }
     }
 
-    private init() {
-        let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+    init(directory: URL? = nil) {
+        let dir = directory ?? FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs/DockZoom", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("dockzoom.log")
@@ -56,14 +57,12 @@ final class DebugLogger {
     }
 
     private func write(_ line: String) {
-        if fileHandle == nil {
-            fileHandle = try? FileHandle(forWritingTo: fileURL)
-            if fileHandle == nil {
-                FileManager.default.createFile(atPath: fileURL.path, contents: nil)
-                fileHandle = try? FileHandle(forWritingTo: fileURL)
-            }
-            fileHandle?.seekToEndOfFile()
-        }
+        // Reopen after rotation and append at write time. Another instance may
+        // have logged a message since the previous write during a relaunch.
+        let fd = Darwin.open(fileURL.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        try? fileHandle?.close()
+        fileHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         try? fileHandle?.write(contentsOf: Data(line.utf8))
         rotateIfNeeded()
     }
@@ -75,8 +74,7 @@ final class DebugLogger {
         fileHandle = nil
         let backup = fileURL.deletingPathExtension()
             .appendingPathExtension("log.1")
-        try? FileManager.default.removeItem(at: backup)
-        try? FileManager.default.moveItem(at: fileURL, to: backup)
+        _ = rename(fileURL.path, backup.path)
     }
 
     private static let formatter: DateFormatter = {

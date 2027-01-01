@@ -33,10 +33,15 @@ struct PanelCard<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     let content: Content
-    init(@ViewBuilder content: () -> Content) { self.content = content() }
+    let fillHeight: Bool
+    init(fillHeight: Bool = false, @ViewBuilder content: () -> Content) {
+        self.content = content()
+        self.fillHeight = fillHeight
+    }
     var body: some View {
         content
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil,
+                   alignment: fillHeight ? .topLeading : .leading)
             .padding(17)
             .background(RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .fill(scheme == .dark ? Color.white.opacity(0.043) : Color.white.opacity(0.86)))

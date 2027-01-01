@@ -10,6 +10,7 @@ final class UpdateChecker: ObservableObject {
     private let request: Request
     private let defaults: UserDefaults
     private let settings: SettingsManager
+    private let now: () -> Date
     private let lastCheckKey = "LastUpdateCheckDate"
     private let worker = DispatchQueue(label: "com.dockzoom.install", qos: .utility)
     private var timer: Timer?
@@ -20,7 +21,12 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var installing = false
     private var preparations = 0
     var protectingFiles: Bool { installing || preparations > 0 }
-    private var retryAt: Date?
+    // A successful metadata fetch and a completed installation are distinct.
+    // Keep the shorter retry deadline across restarts, even with a recent check.
+    private var retryAt: Date? {
+        get { defaults.object(forKey: "NextUpdateRetryDate") as? Date }
+        set { defaults.set(newValue, forKey: "NextUpdateRetryDate") }
+    }
     private let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? kDockZoomVersion
     private let releases = URL(string: "https://github.com/Namelessying/DockZoom/releases/latest")!
 
@@ -29,10 +35,12 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var automatic: Bool
     @Published private(set) var lastCheck: Date?
 
-    init(defaults: UserDefaults = .standard, request: @escaping Request = { url, limit, reply in
+    init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
+         request: @escaping Request = { url, limit, reply in
         ReleaseTransport(limit: limit, completion: reply).start(url)
     }) {
         self.defaults = defaults
+        self.now = now
         self.settings = defaults === UserDefaults.standard ? .shared : SettingsManager(defaults: defaults)
         self.automatic = settings.automaticUpdates
         self.lastCheck = defaults.object(forKey: lastCheckKey) as? Date
@@ -75,9 +83,12 @@ final class UpdateChecker: ObservableObject {
         if !manual {
             guard automatic else { return }
             if !force {
+                let date = now()
                 if let retryAt {
-                    guard Date() >= retryAt else { return }
-                } else if !UpdateSchedule.isDue(enabled: true, last: lastCheck, now: Date()) { return }
+                    let remaining = retryAt.timeIntervalSince(date)
+                    // Retry deadlines never exceed a day. Recover after a clock reset.
+                    if remaining > 0 && remaining <= 86400 { return }
+                } else if !UpdateSchedule.isDue(enabled: true, last: lastCheck, now: date) { return }
             }
         }
         busy = true
@@ -86,13 +97,13 @@ final class UpdateChecker: ObservableObject {
         let id = generation
         task = request(DockRelease.latestURL, 1024 * 1024) { [weak self] result in
             guard let self, self.generation == id else { return }
-            guard case .success(let data) = result,
-                  let release = try? JSONDecoder().decode(DockRelease.self, from: data),
+            guard let data = self.received(result) else { return }
+            guard let release = try? JSONDecoder().decode(DockRelease.self, from: data),
                   let version = release.version else {
                 self.fail(UpdateFailure.unavailable, retryIn: 3600)
                 return
             }
-            self.lastCheck = Date()
+            self.lastCheck = self.now()
             self.defaults.set(self.lastCheck, forKey: self.lastCheckKey)
             self.retryAt = nil
             guard Self.isNewer(version, than: self.current) else {
@@ -126,20 +137,26 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
+    private func received(_ response: Result<Data, Error>, expectedSize: Int? = nil) -> Data? {
+        switch response {
+        case .success(let data) where expectedSize == nil || data.count == expectedSize:
+            return data
+        case .failure(let error as ReleaseTransport.RejectedResponse):
+            fail(error, retryIn: 3600, message: error.localizedDescription)
+        default:
+            fail(UpdateFailure.unavailable, retryIn: 3600)
+        }
+        return nil
+    }
+
     private func download(_ package: ReleasePackage, id: Int) {
         status = "正在下载 \(package.version)…"
         task = request(package.signatureURL, package.signatureSize) { [weak self] response in
             guard let self, self.generation == id else { return }
-            guard case .success(let signature) = response, signature.count == package.signatureSize else {
-                self.fail(UpdateFailure.unavailable, retryIn: 3600)
-                return
-            }
+            guard let signature = self.received(response, expectedSize: package.signatureSize) else { return }
             self.task = self.request(package.imageURL, package.byteCount) { [weak self] response in
                 guard let self, self.generation == id else { return }
-                guard case .success(let data) = response, data.count == package.byteCount else {
-                    self.fail(UpdateFailure.unavailable, retryIn: 3600)
-                    return
-                }
+                guard let data = self.received(response, expectedSize: package.byteCount) else { return }
                 self.prepare(data, signature: signature, package: package, id: id)
             }
         }
@@ -240,12 +257,12 @@ final class UpdateChecker: ObservableObject {
         wantsFeedback = false
         task = nil
         status = message
-        DebugLogger.shared.log("检查更新: \(message)")
+        if defaults === UserDefaults.standard { DebugLogger.shared.log("检查更新: \(message)") }
     }
 
     private func fail(_ error: Error, retryIn: TimeInterval, message: String? = nil) {
         let feedback = wantsFeedback
-        retryAt = Date().addingTimeInterval(retryIn)
+        retryAt = automatic ? now().addingTimeInterval(retryIn) : nil
         let text = message ?? (error as? UpdateFailure)?.errorDescription ?? UpdateFailure.installFailed.localizedDescription
         finish(text)
         if feedback { notify("暂时无法更新", text, link: true) }

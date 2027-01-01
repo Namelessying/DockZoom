@@ -10,6 +10,9 @@ struct DockZoomBadge: View {
         Group {
             if let icon = artwork ?? DockZoomIcon.image {
                 Image(nsImage: icon).resizable().interpolation(.high)
+                    // At toolbar sizes the system icon shadow ends in a visible square.
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.21, style: .continuous)
+                        .inset(by: size <= 32 ? size * 0.09 : 0))
             } else {
                 DockMark().padding(size * 0.1)
             }

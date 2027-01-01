@@ -24,6 +24,14 @@ final class WindowStateTracker {
 
     private var snapshots: [pid_t: Snapshot] = [:]
     private let lock = NSLock()
+    // Steam's helper can be the only process with a window. Keep its identity
+    // while minimized without polling every helper's AX service on each tick.
+    private var steamOwner: pid_t?
+    var lastVisibleSteamPID: pid_t? {
+        lock.lock()
+        defer { lock.unlock() }
+        return steamOwner
+    }
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.dockzoom.state", qos: .utility)
     private let urgentQueue = DispatchQueue(label: "com.dockzoom.state.urgent", qos: .userInteractive)
@@ -92,6 +100,7 @@ final class WindowStateTracker {
         lock.lock()
         session = nil
         snapshots.removeAll()
+        steamOwner = nil
         lock.unlock()
     }
 
@@ -173,11 +182,12 @@ final class WindowStateTracker {
                 visibleCount: visibleCount,
                 minimizedCount: axMin,
                 updatedAt: sampledAt
-            ), forPID: pid, in: session)
+            ), forPID: pid, in: session, steam: SteamHandler.handles(app.bundleIdentifier))
         }
         lock.lock()
         if self.session == session {
             snapshots = snapshots.filter { livePIDs.contains($0.key) || $0.value.updatedAt > sampledAt }
+            if let pid = steamOwner, snapshots[pid] == nil { steamOwner = nil }
         }
         lock.unlock()
     }
@@ -203,15 +213,16 @@ final class WindowStateTracker {
             self.store(Snapshot(
                 isActive: app.isActive, isHidden: app.isHidden, visibleCount: cgVisible,
                 minimizedCount: axMin, updatedAt: sampledAt
-            ), forPID: pid, in: session)
+            ), forPID: pid, in: session, steam: SteamHandler.handles(app.bundleIdentifier))
         }
     }
 
     /// 较早开始的周期采样不得覆盖动作后的紧急采样。
-    private func store(_ snapshot: Snapshot, forPID pid: pid_t, in session: UUID) {
+    private func store(_ snapshot: Snapshot, forPID pid: pid_t, in session: UUID, steam: Bool) {
         lock.lock()
         if self.session == session, snapshots[pid]?.updatedAt ?? 0 <= snapshot.updatedAt {
             snapshots[pid] = snapshot
+            if steam && snapshot.visibleCount > 0 && !snapshot.isHidden { steamOwner = pid }
         }
         lock.unlock()
     }
@@ -220,6 +231,7 @@ final class WindowStateTracker {
         guard pid > 0 else { return }
         lock.lock()
         snapshots.removeValue(forKey: pid)
+        if steamOwner == pid { steamOwner = nil }
         lock.unlock()
     }
 

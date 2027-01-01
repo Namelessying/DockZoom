@@ -202,15 +202,11 @@ struct PauseButton: View {
 struct OverviewTab: View {
     @ObservedObject var model: PanelModel
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(spacing: 12) {
-                PanelCard { WindowTotals(model: model, compact: false) }
-                PanelCard { WindowBreakdown(model: model, compact: false) { model.tab = .general } }
-            }
-            VStack(spacing: 12) {
-                PanelCard {
-                    VStack(alignment: .leading, spacing: 12) {
-                        PanelHeading(title: "Dock 控制")
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                PanelCard(fillHeight: true) { WindowTotals(model: model, compact: false) }
+                PanelCard(fillHeight: true) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             DockStatus(model: model)
                             Spacer()
@@ -219,34 +215,50 @@ struct OverviewTab: View {
                         Divider()
                         QuickControls(model: model)
                     }
-                }
-                PanelCard {
-                    VStack(alignment: .leading, spacing: 13) {
-                        PanelHeading(title: "系统权限")
-                        permission("辅助功能", model.snapshot.working)
-                        permission("屏幕录制", model.snapshot.screenAccess, optional: true)
-                        Button { model.tab = .general } label: {
-                            HStack {
-                                Text("管理权限")
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption2)
-                            }
-                        }.buttonStyle(PanelButton())
-                    }
-                }
-                PanelCard {
-                    VStack(alignment: .leading, spacing: 14) {
+                }.frame(width: 224)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                PanelCard { WindowBreakdown(model: model, compact: false) { model.tab = .general } }
+                sidebar.frame(width: 224)
+            }
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 12) {
+            PanelCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    PanelHeading(title: "系统权限")
+                    Spacer(minLength: 8)
+                    permission("辅助功能", model.snapshot.working)
+                    Spacer(minLength: 8)
+                    permission("屏幕录制", model.snapshot.screenAccess, optional: true)
+                    Spacer(minLength: 8)
+                    Button { model.tab = .general } label: {
                         HStack {
-                            Text("快捷键").font(PanelInk.title)
+                            Text("管理权限")
                             Spacer()
-                            PanelIconButton("slider.horizontal.3", "编辑快捷键") { model.tab = .shortcuts }
+                            Image(systemName: "chevron.right").font(.caption2)
                         }
-                        shortcut("暂停或恢复", SettingsManager.pauseBundleID)
-                        Divider()
-                        shortcut("全部收起", SettingsManager.bossKeyBundleID)
-                    }
+                    }.buttonStyle(PanelButton())
                 }
-            }.frame(width: 224)
+            }
+            PanelCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("快捷键").font(PanelInk.title)
+                        Spacer()
+                        PanelIconButton("slider.horizontal.3", "编辑快捷键") { model.tab = .shortcuts }
+                    }
+                    Spacer(minLength: 8)
+                    shortcut("暂停或恢复", SettingsManager.pauseBundleID)
+                    Spacer(minLength: 8)
+                    Divider()
+                    Spacer(minLength: 8)
+                    shortcut("全部收起", SettingsManager.bossKeyBundleID)
+                }
+            }
         }
     }
 

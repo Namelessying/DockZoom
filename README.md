@@ -9,7 +9,7 @@
 
 [下载最新正式版](https://github.com/Namelessying/DockZoom/releases/latest) · [安装与授权](#安装与授权) · [首次打开被拦截](#首次打开被拦截) · [自动更新](#自动更新) · [构建与运行](#构建与运行)
 
-## v0.3.0 窗口总览和自动更新
+## 窗口总览和自动更新
 
 双击 **DockZoom** 就能打开总览。按「全部」「可见」「已收起」筛选，查看每个应用的窗口数量。右侧可以直接暂停 DockZoom、切换悬停预览和摇窗聚焦，或查看权限与快捷键。
 
@@ -24,9 +24,16 @@
 |---|---|
 | <img src="images/menu-bar.png" width="328" alt="菜单栏窗口统计与常用开关"> | <img src="images/launcher.png" width="328" alt="DockZoom 开关运行状态与操作"> |
 
-<sub>图片由原生界面生成，使用示例窗口和权限状态。总览会跟随系统切换深浅色，也可在「通用」里单独设置。实际可下载版本以 GitHub Releases 为准。</sub>
+<sub>图中是 v0.3.1 的界面预览，使用示例数据。总览可以跟随系统切换深浅色，也可在「通用」里单独设置。正式版以 [GitHub Releases](https://github.com/Namelessying/DockZoom/releases/latest) 为准。</sub>
 
-### 这一版还改了什么
+### v0.3.1 更新预览
+
+- **窗口布局**将顶部标签栏居中，总览和通用页的左右卡片按行对齐。
+- **点击与恢复**修复 Steam 主程序和辅助进程分开管理窗口时点不动的问题。快速连点微信时优先恢复聊天窗口，恢复普通窗口时跳过浮动面板。
+- **预览与摇窗**避免过期的预览结果覆盖刚更新的窗口列表。拖动一段距离后再快速摇窗，也能触发聚焦。
+- **自动更新**在重启后保留失败重试时间。GitHub 返回错误时显示状态码，方便排查。修复了多个进程交替写入日志时可能出现的乱码。
+
+### v0.3.0 主要改动
 
 - **自动更新**可按天检查 GitHub 正式版。安装前校验发布签名，完成后自动重启，只保留上一次备份。
 - **图标**换成了带红黄绿按钮的窗口。主程序、开关、卸载器和应用内的标题与弹窗使用同一图案，菜单栏图标随系统切换黑白。
@@ -171,12 +178,13 @@ open .build/DockZoom.app       # 运行
 发布者在持有项目签名密钥的 Mac 上构建，同一发布页需附上 **DMG 及其同名的 .sig 文件**。项目只包含公钥。维护已有发布通道时请勿重新生成密钥。
 
 ```bash
-DOCKZOOM_SIGN_UPDATE=1 ./scripts/make-dmg.sh 0.3.0
-DOCKZOOM_TEST_DMG="$PWD/.build/DockZoom-全套-0.3.0.dmg" swift test --filter testSignedInstallerAndSingleBackup
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Support/Info.plist)"
+DOCKZOOM_SIGN_UPDATE=1 ./scripts/make-dmg.sh "$VERSION"
+DOCKZOOM_TEST_DMG="$PWD/.build/DockZoom-全套-$VERSION.dmg" swift test --filter testSignedInstallerAndSingleBackup
 DOCKZOOM_TEST_LATEST=1 swift test --filter testRealReleaseMetadataWithoutInstallingAnything
 ```
 
-可将两份文件一同重命名为 `DockZoom-0.3.0.dmg` 和 `DockZoom-0.3.0.dmg.sig`。任何修改 DMG 内容的步骤都应在生成签名前完成。仅为独立新项目初始化签名时，先在独立副本中移除旧公钥，再运行 `bash scripts/sign-update.sh --initialize`。新项目签名的包不能更新原项目。发布签名与 Apple 的 Developer ID 签名、公证各自独立。
+可将两份文件一同重命名为 `DockZoom-<版本号>.dmg` 和 `DockZoom-<版本号>.dmg.sig`。任何修改 DMG 内容的步骤都应在生成签名前完成。仅为独立新项目初始化签名时，先在独立副本中移除旧公钥，再运行 `bash scripts/sign-update.sh --initialize`。新项目签名的包不能更新原项目。发布签名与 Apple 的 Developer ID 签名、公证各自独立。
 
 ### 对外发布签名与公证
 
@@ -187,7 +195,7 @@ DOCKZOOM_SIGN_IDENTITY="Developer ID Application: 你的名称 (TEAMID)" \
 DOCKZOOM_NOTARY_PROFILE="DockZoom-Notary" \
 DOCKZOOM_REQUIRE_DISTRIBUTION=1 \
 DOCKZOOM_SIGN_UPDATE=1 \
-./scripts/make-dmg.sh 0.3.0
+./scripts/make-dmg.sh
 ```
 
 脚本会为三个 App 启用 Hardened Runtime（主 App 同时带 Finder 自动化 entitlement）、签名 DMG、提交苹果公证并装订公证票据；任一步失败都会终止发布。
