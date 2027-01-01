@@ -1,6 +1,4 @@
-<img src="images/app-icon.png" width="96" height="96" alt="DockZoom 窗口图标" align="right">
-
-# DockZoom
+# <img src="images/app-icon.png" width="40" height="40" alt="" align="top"> DockZoom
 
 [![版本](https://img.shields.io/github/v/release/Namelessying/DockZoom?label=版本)](https://github.com/Namelessying/DockZoom/releases/latest)
 [![CI](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml/badge.svg)](https://github.com/Namelessying/DockZoom/actions/workflows/ci.yml)
